@@ -6,6 +6,21 @@
   "screenshots": [],
   "versions": [
     {
+      "version": "0.3.14",
+      "capabilities": [
+        "storage.instance",
+        "market.read",
+        "market.chart",
+        "alerts.manage"
+      ],
+      "sizeBytes": 133400,
+      "sha256": "53b61928f24d2b57bfb8e7b1a1f9e5114c3603c81c99dbf98e57c5193a75e75e",
+      "minHostVersion": "0.5.15",
+      "releaseNotes": "- K 线未收盘时保留同一周期已观测的最高价和最低价，避免报价预览、历史快照和实时推送交接时回退。收盘后采用币安最终数据。",
+      "status": "published",
+      "downloadUrl": "https://github.com/Cosmocraft996/SoulDesk-Widgets/releases/download/widget-market-v0.3.14/local.souldesk.market-0.3.14.zip"
+    },
+    {
       "version": "0.3.13",
       "capabilities": [
         "storage.instance",
