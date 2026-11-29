@@ -1,5 +1,6 @@
 import {connectHost} from './host.js';
 import {indicatorTemplates,emaSeries} from './chart-indicators.js';
+import {maintainChartSubscription} from './chart-subscription.js';
 import {comparePrice,directionAtPrice} from './price.js';
 import {$,marketName,pair,marketId,quoteKey,quoteId,formatPrice,percentage,tone,timeText,element,canvasContext,drawLine,ruleStatus} from './market-ui.js';
 
@@ -953,14 +954,28 @@ await host.ready();
 if (host.preview) $('chart-empty').textContent='隔离试加载';
 else {
   const restoredView=restoreChartView();
-  void host.subscribe(isPerp?[quoteKey(instrument),quoteKey(instrument,'mark')]:[quoteKey(instrument)],snapshot=>{
+  const subscribeQuotes=()=>host.subscribe(isPerp?[quoteKey(instrument),quoteKey(instrument,'mark')]:[quoteKey(instrument)],snapshot=>{
     if (snapshot.error&&!snapshot.quotes) { fail(snapshot.error); return; }
     sourceNow=snapshot.marketStatus?.[market]?.sourceNow??0;
     quotes=new Map(snapshot.quotes.map(q=>[quoteId(q.key),q]));
     if (!$('chart-rule-form').hidden&&!editing&&!draftTouched&&!$('alert-threshold').value&&freshQuote()) $('alert-threshold').value=defaultThreshold(draftSide);
     if (waitingForQuote&&freshQuote()) queueDraftSave();
     explainDraft(); draw();
-  }).catch(fail);
+  });
+  let subscriptionError;
+  const maintainQuotes=maintainChartSubscription(subscribeQuotes, error=>{
+    subscriptionError=error?.message??String(error);
+    fail(error);
+  }, ()=>{
+    if (subscriptionError&&$('chart-error').textContent===subscriptionError) message('chart-error');
+    subscriptionError=undefined;
+  });
+  const refreshRealtime=()=>{
+    if (document.hidden) return;
+    void maintainQuotes();
+    void pollLive();
+  };
+  refreshRealtime();
   try {
     const settings=await host.request('settings.get');
     maPeriods=parsePeriods(settings.maPeriods??'')??defaultMa;
@@ -975,8 +990,8 @@ else {
   seriesReady=true;
   chartPeriod.disabled=chartTemplate.disabled=false;
   void loadSeries();
-  void pollLive();
-  setInterval(()=>void pollLive(),1000);
+  refreshRealtime();
+  setInterval(refreshRealtime,1000);
   setInterval(()=>{
     if (document.hidden) return;
     refreshInterest();
@@ -985,7 +1000,7 @@ else {
   },5000);
   document.addEventListener('visibilitychange',()=>{
     if (document.hidden) releaseLive();
-    else { void pollLive(); refreshInterest(); }
+    else { refreshRealtime(); refreshInterest(); }
   });
   window.addEventListener('pagehide',releaseLive);
   setInterval(()=>void readRules().catch(fail),7500);

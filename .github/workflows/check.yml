@@ -18,6 +18,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.14.1
+      - name: 验证行情组件
+        run: node --test widgets/market/*.test.js
       - name: 校验组件包与已发布目录
         env:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
