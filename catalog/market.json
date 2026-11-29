@@ -6,6 +6,21 @@
   "screenshots": [],
   "versions": [
     {
+      "version": "0.3.15",
+      "capabilities": [
+        "storage.instance",
+        "market.read",
+        "market.chart",
+        "alerts.manage"
+      ],
+      "sizeBytes": 134549,
+      "sha256": "bf075ef753d4a500d85c2eb050bed85371eccf34055d2d11719f892faacae144",
+      "minHostVersion": "0.5.16",
+      "releaseNotes": "- 重连后按缺口逐段补齐 K 线，部分历史响应会继续重试。采用宿主确认的收盘状态，避免跨收盘的缓存冻结盘中数据。\n- 自选保存检测同一实例的多窗口冲突，保留编辑输入并提示确认最新列表。此修复需配套宿主支持。",
+      "status": "published",
+      "downloadUrl": "https://github.com/Cosmocraft996/SoulDesk-Widgets/releases/download/widget-market-v0.3.15/local.souldesk.market-0.3.15.zip"
+    },
+    {
       "version": "0.3.14",
       "capabilities": [
         "storage.instance",
