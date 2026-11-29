@@ -1,5 +1,6 @@
 import {connectHost} from './host.js';
 import {indicatorTemplates,emaSeries} from './chart-indicators.js';
+import {applyCandleQuote,mergeCandle} from './chart-candles.js';
 import {maintainChartSubscription} from './chart-subscription.js';
 import {comparePrice,directionAtPrice} from './price.js';
 import {$,marketName,pair,marketId,quoteKey,quoteId,formatPrice,percentage,tone,timeText,element,canvasContext,drawLine,ruleStatus} from './market-ui.js';
@@ -149,7 +150,8 @@ function mergeRows(existing,incoming,keepExisting=false) {
     const previous=byTime.get(row.time);
     if (previous?.closed===true&&row.closed!==true) continue;
     if (keepExisting&&previous&&(previous.closed===true||row.closed!==true)) continue;
-    byTime.set(row.time,row);
+    // 未收盘快照与推送可能交错，同一根线已观测的极值需要保留。
+    byTime.set(row.time,previous?.open!==undefined&&row.open!==undefined?mergeCandle(previous,row):row);
   }
   return existing.slice(0,start).concat([...byTime.values()].sort((a,b)=>a.time-b.time),existing.slice(end));
 }
@@ -180,7 +182,13 @@ function initialLimit() {
 function applyBars(rows) {
   const previousLatest=bars.at(-1)?.time;
   bars=mergeRows(bars,rows);
+  retainQuoteExtremes();
   if (previousLatest&&offset>rightPadding) offset+=(bars.at(-1).time-previousLatest)/duration[period];
+}
+
+function retainQuoteExtremes() {
+  // 只保留成交极值，最新价仍随当前报价的新鲜度显示。
+  if (bars.length) bars[bars.length-1]=applyCandleQuote(bars.at(-1),freshQuote());
 }
 
 function releaseLive() {
@@ -350,13 +358,7 @@ async function loadOlder(emaOnly=false) {
 }
 
 function activeBar(last) {
-  if (typeof last.closed==='boolean') return last;
-  const q=freshQuote();
-  if (!q||q.sourceUtcMs<last.time||q.sourceUtcMs>last.closeTime) return last;
-  const live={...last,close:q.price};
-  if (comparePrice(q.price,last.high)>0) live.high=q.price;
-  if (comparePrice(q.price,last.low)<0) live.low=q.price;
-  return live;
+  return applyCandleQuote(last,freshQuote(),{previewClose:true});
 }
 function overlays(data, first, last, length, deviations=false) {
   const closes=data.map(row=>Number(row.close));
@@ -958,6 +960,7 @@ else {
     if (snapshot.error&&!snapshot.quotes) { fail(snapshot.error); return; }
     sourceNow=snapshot.marketStatus?.[market]?.sourceNow??0;
     quotes=new Map(snapshot.quotes.map(q=>[quoteId(q.key),q]));
+    retainQuoteExtremes();
     if (!$('chart-rule-form').hidden&&!editing&&!draftTouched&&!$('alert-threshold').value&&freshQuote()) $('alert-threshold').value=defaultThreshold(draftSide);
     if (waitingForQuote&&freshQuote()) queueDraftSave();
     explainDraft(); draw();
