@@ -250,7 +250,7 @@ function renderChoices() {
   if (preferred && !visible.includes(preferred)) visible.unshift(preferred);
   $('watch-choice').replaceChildren(...visible.map(item=>new Option(`${pair(item)} · ${marketName(item)}`,marketId(item))));
   if (preferred) $('watch-choice').value=marketId(preferred);
-  $('watch-save').disabled=saving || !$('watch-choice').value || !editing&&items.length>=20;
+  $('watch-save').disabled=saving || !$('watch-choice').value || (editing?!existing:items.length>=20);
   $('watch-hint').textContent=editing?'替换或移出自选后，已设置的警报继续运行。':!catalog.size?'等待币安目录。连接恢复后可搜索交易对。':'同名现货和永续可同时添加。';
 }
 
@@ -261,7 +261,7 @@ function openEditor(id=null) {
   $('watch-editor-title').textContent=id?'编辑自选':'添加自选';
   $('watch-alias').value=items[index]?.alias ?? '';
   for (const control of ['move-up','move-down','watch-remove']) $(control).hidden=!id;
-  $('move-up').disabled=index<=0; $('move-down').disabled=index>=items.length-1;
+  updateEditorActions();
   renderChoices(); $('watch-editor').showModal(); $('watch-search').focus();
 }
 
@@ -271,7 +271,7 @@ async function saveItems(next,animate=false) {
   const before=new Map(animate?[...rowMap].map(([id,row])=>[id,row.row.getBoundingClientRect()]):[]);
   try {
     const oldIds=new Set(items.map(marketId));
-    items=await host.request('watchlist.setItems',next);
+    items=await host.request('watchlist.setItems',{expectedItems:items,items:next});
     $('watch-editor').close(); buildRows(); report();
     if (animate&&!matchMedia('(prefers-reduced-motion: reduce)').matches) for (const [id,{row}] of rowMap) {
       const a=before.get(id), b=row.getBoundingClientRect();
@@ -280,8 +280,24 @@ async function saveItems(next,animate=false) {
     if (oldIds.size!==items.length||items.some(item=>!oldIds.has(marketId(item)))) {
       void subscribe().catch(report); void loadHistory();
     }
-  } catch(error) { if ($('watch-editor').open) message('watch-error',error.message); else report(error); }
+  } catch(error) {
+    if (error.message.includes('WATCHLIST_CONFLICT')) {
+      try {
+        items=await host.request('watchlist.getItems'); buildRows();
+        void subscribe().catch(report); void loadHistory();
+        if ($('watch-editor').open) updateEditorActions();
+      } catch(refreshError) { report(refreshError); }
+    }
+    if ($('watch-editor').open) message('watch-error',error.message); else report(error);
+  }
   finally { saving=false; if ($('watch-editor').open) renderChoices(); }
+}
+
+function updateEditorActions() {
+  const index=items.findIndex(item=>marketId(item)===editing);
+  $('move-up').disabled=index<=0;
+  $('move-down').disabled=index<0||index>=items.length-1;
+  $('watch-remove').disabled=index<0;
 }
 
 $('watch-add').onclick=()=>openEditor(); $('watch-cancel').onclick=()=>$('watch-editor').close();

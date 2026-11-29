@@ -1,6 +1,6 @@
 import {connectHost} from './host.js';
 import {indicatorTemplates,emaSeries} from './chart-indicators.js';
-import {applyCandleQuote,mergeCandle} from './chart-candles.js';
+import {applyCandleQuote,confirmedRows,firstMissingCandle,mergeCandle} from './chart-candles.js';
 import {maintainChartSubscription} from './chart-subscription.js';
 import {comparePrice,directionAtPrice} from './price.js';
 import {$,marketName,pair,marketId,quoteKey,quoteId,formatPrice,percentage,tone,timeText,element,canvasContext,drawLine,ruleStatus} from './market-ui.js';
@@ -57,7 +57,7 @@ $('chart-source').value=source;
 let visible=defaultVisible, offset=0, priceRange=null, cursor=null, drag=null, scale=null;
 let loading=false, flow=0, loadingHistory=false, historyDone=false, historyRetryAt=0, historyEndTime=null;
 let historyOptions=true, liveSupported=true, liveBusy=false, liveGeneration=null, liveLease=null;
-let liveRows=[], liveEvent=null, restSynced=false, nextSeriesAt=0, nextOiAt=0, lastLiveAt=0, gapStart=null, sourceNow=0;
+let liveRows=[], liveEvent=null, restSynced=false, nextSeriesAt=0, nextOiAt=0, lastLiveAt=0, gapStart=null, gapEnd=null;
 let rules=[], quotes=new Map(), editing=null, saving=false, draftSide='up', draftPrice=null, draftTouched=false;
 let ruleLabels=[], pendingLevel=null, rulesRequest=0;
 let draftId=null, autoSaveTimer=null, savePending=false, waitingForQuote=false;
@@ -156,11 +156,6 @@ function mergeRows(existing,incoming,keepExisting=false) {
   return existing.slice(0,start).concat([...byTime.values()].sort((a,b)=>a.time-b.time),existing.slice(end));
 }
 
-function confirmedRows(rows,before) {
-  return rows.map((row,index)=>row.closeTime<before||rows[index+1]?.time>row.closeTime
-    ? {...row,closed:true}:row);
-}
-
 function seriesFailure(error) {
   return /RATE_LIMITED\b|HTTP\s+(?:429|418)\b/i.test(error?.message??error??'')
     ? '币安限流，稍后自动重试':'上次 K 线更新失败';
@@ -202,7 +197,7 @@ async function loadSeries(reset=false,full=false) {
     releaseLive();
     flow++; bars=[]; interest=[]; seriesWarning=''; oiWarning='';
     emaCache=null;
-    liveRows=[]; liveEvent=null; liveGeneration=null; restSynced=false; gapStart=null; nextSeriesAt=0; nextOiAt=0; lastLiveAt=0;
+    liveRows=[]; liveEvent=null; liveGeneration=null; restSynced=false; gapStart=null; gapEnd=null; nextSeriesAt=0; nextOiAt=0; lastLiveAt=0;
     loadingHistory=false; historyDone=false; historyRetryAt=0; historyEndTime=null;
     resetView(visible); draw();
   }
@@ -217,36 +212,34 @@ async function loadSeries(reset=false,full=false) {
       try {
         const saved=await host.request('market.candles',{...args,cachedOnly:true});
         if (generation!==flow) return;
-        applyBars(confirmedRows(saved.rows,Infinity));
+        applyBars(confirmedRows(saved.rows,true));
         if (bars.length) { seriesWarning='正在更新，已显示本地缓存'; draw(); }
       } catch(error) {
         if (/unknown field|未知参数/i.test(error.message)) historyOptions=false;
       }
     }
     if (generation!==flow) return;
-    const missing=gapStart;
-    const after=missing??bars.at(-1)?.time;
-    const tailCount=after&&Math.ceil((Date.now()-after)/duration[interval])+2;
-    if (historyOptions&&restSynced&&!full&&bars.length>=limit&&tailCount>0&&tailCount<limit) {
+    const missing=gapEnd===null?null:gapStart;
+    const step=duration[interval], after=bars.at(-1)?.time;
+    const tailCount=after&&Math.ceil((Date.now()-after)/step)+2;
+    if (missing!==null) {
+      args.startTime=missing;
+      args.limit=Math.min(pageSize,(gapEnd-missing)/step+1);
+      args.endTime=missing+(args.limit-1)*step;
+    } else if (historyOptions&&restSynced&&!full&&bars.length>=limit&&tailCount>0&&tailCount<limit) {
       args.startTime=after; args.limit=Math.max(2,tailCount);
     }
-    // 请求前的交易所时间用于确认已收盘，避免把跨收盘返回的旧快照误当成最终值。
-    const before=sourceNow-5000;
     const {rows,stale,warning}=await host.request('market.candles',args);
     if (generation!==flow) return;
-    applyBars(confirmedRows(rows,stale?Infinity:before));
+    applyBars(confirmedRows(rows,stale));
     applyBars(liveRows);
-    if (!stale) {
-      restSynced=true;
-      if (gapStart===missing) {
-        if (missing!==null&&args.startTime===undefined&&rows.length===limit&&rows[0].time>missing+duration[interval]) {
-          historyEndTime=rows[0].time-1;
-          historyDone=false; historyRetryAt=0;
-        }
-        gapStart=null;
-      }
+    if (!stale) restSynced=true;
+    if (missing!==null&&gapStart===missing&&gapEnd!==null) {
+      gapStart=firstMissingCandle(bars,missing,gapEnd,step);
+      if (gapStart===null) gapEnd=null;
+      else if (!stale) nextSeriesAt=Date.now()+(gapStart===missing?10_000:1000);
     }
-    seriesWarning=stale?seriesFailure(warning):bars.length?'':'暂未取得 K 线';
+    seriesWarning=stale?seriesFailure(warning):gapStart!==null?'正在补齐断线期间的 K 线':bars.length?'':'暂未取得 K 线';
   } catch(error) {
     if (generation===flow) seriesWarning=seriesFailure(error);
   } finally {
@@ -264,7 +257,10 @@ async function pollLive() {
     if (generation!==flow) return;
     const newConnection=next.connected&&next.generation!==liveGeneration;
     if (!next.connected||newConnection) {
-      if (liveGeneration!==null&&bars.length) gapStart??=bars.at(-1).time;
+      if (liveGeneration!==null&&bars.length) {
+        gapStart??=bars.at(-1).time;
+        gapEnd=null;
+      }
       liveRows=[]; liveEvent=null;
     }
     liveGeneration=next.connected?next.generation:null;
@@ -274,12 +270,21 @@ async function pollLive() {
       gapStart=previous;
       nextSeriesAt=0;
     }
-    if (newConnection&&gapStart!==null) nextSeriesAt=0;
     if (next.eventTime!==liveEvent) lastLiveAt=Date.now();
     liveEvent=next.eventTime;
     liveRows=next.rows;
     applyBars(liveRows);
-    if (gapStart!==null&&Date.now()>=nextSeriesAt) void loadSeries();
+    if (gapStart!==null) {
+      if (gapEnd===null) {
+        gapEnd=next.rows.at(-1).time-duration[period];
+        nextSeriesAt=0;
+      }
+      gapStart=firstMissingCandle(bars,gapStart,gapEnd,duration[period]);
+      if (gapStart===null) {
+        gapEnd=null;
+        if (seriesWarning==='正在补齐断线期间的 K 线') seriesWarning='';
+      } else if (Date.now()>=nextSeriesAt) void loadSeries();
+    }
     draw();
   } catch(error) {
     if (/METHOD_NOT_FOUND|未知业务接口/.test(error.message)) liveSupported=false;
@@ -342,7 +347,7 @@ async function loadOlder(emaOnly=false) {
         fullPage=older.length===pageSize;
       }
     }
-    bars=mergeRows(bars,confirmedRows(older,stale?Infinity:earliest),true);
+    bars=mergeRows(bars,confirmedRows(older,stale),true);
     if (older.length&&isPerp&&indicators.oi&&earliest>Date.now()-30*86400000&&earliest<(interest[0]?.time??Infinity)) {
       void loadInterest(generation,earliest);
     }
@@ -958,7 +963,6 @@ else {
   const restoredView=restoreChartView();
   const subscribeQuotes=()=>host.subscribe(isPerp?[quoteKey(instrument),quoteKey(instrument,'mark')]:[quoteKey(instrument)],snapshot=>{
     if (snapshot.error&&!snapshot.quotes) { fail(snapshot.error); return; }
-    sourceNow=snapshot.marketStatus?.[market]?.sourceNow??0;
     quotes=new Map(snapshot.quotes.map(q=>[quoteId(q.key),q]));
     retainQuoteExtremes();
     if (!$('chart-rule-form').hidden&&!editing&&!draftTouched&&!$('alert-threshold').value&&freshQuote()) $('alert-threshold').value=defaultThreshold(draftSide);

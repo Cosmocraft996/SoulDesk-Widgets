@@ -14,6 +14,21 @@ export function mergeCandle(previous,candle) {
   return preserveCandleExtremes(candle,previous.high,previous.low);
 }
 
+export function firstMissingCandle(rows,start,end,step) {
+  let expected=start;
+  for (const row of rows) {
+    if (row.time<expected) continue;
+    if (expected>end||row.time!==expected||row.closed!==true) break;
+    expected+=step;
+  }
+  return expected<=end?expected:null;
+}
+
+export function confirmedRows(rows,settledCache=false) {
+  return rows.map((row,index)=>settledCache||rows[index+1]?.time>row.closeTime
+    ? {...row,closed:true}:row);
+}
+
 export function applyCandleQuote(candle,quote,{previewClose=false}={}) {
   if (!candle||typeof candle.closed==='boolean'||quote?.quality!=='fresh'
     ||!Number.isFinite(quote.sourceUtcMs)||quote.sourceUtcMs<candle.time||quote.sourceUtcMs>candle.closeTime) return candle;

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {applyCandleQuote,mergeCandle} from './src/chart-candles.js';
+import {applyCandleQuote,confirmedRows,firstMissingCandle,mergeCandle} from './src/chart-candles.js';
 
 const time=1795958760000;
 const snapshot={
@@ -50,4 +50,22 @@ test('仅接受该周期的新鲜有效报价，跨周期和首笔成交改写�
   assert.equal(applyCandleQuote(next,trade('59811.58',6)),next);
   const placeholder={...snapshot,open:'59700.00',high:'59700.00',low:'59700.00',close:'59700.00',volume:'0'};
   assert.equal(mergeCandle(placeholder,{...snapshot,closed:false}).low,snapshot.low);
+});
+
+test('收盘前的 REST 缓存保持未收盘，并继续接受同一周期的更新',()=>{
+  const [cached]=confirmedRows([snapshot]);
+  const updated={...snapshot,closed:false,low:'59790.20',close:'59799.00'};
+  assert.equal(mergeCandle(cached,updated).low,updated.low);
+  assert.equal(mergeCandle(cached,updated).close,updated.close);
+  assert.equal(confirmedRows([{...snapshot,closed:true}])[0].closed,true);
+  assert.equal(confirmedRows([snapshot],true)[0].closed,true);
+});
+
+test('补齐分段只跳过连续且收盘已确认的 K 线，空页和部分页保留缺口',()=>{
+  const step=60_000;
+  const candle=(n,closed)=>({...snapshot,time:time+n*step,closeTime:time+(n+1)*step-1,closed});
+  assert.equal(firstMissingCandle([],time,time+3*step,step),time);
+  assert.equal(firstMissingCandle([candle(0,true),candle(2,true)],time,time+3*step,step),time+step);
+  assert.equal(firstMissingCandle([candle(0,true),candle(1,false),candle(2,true)],time,time+3*step,step),time+step);
+  assert.equal(firstMissingCandle([candle(0,true),candle(1,true),candle(2,true),candle(3,true)],time,time+3*step,step),null);
 });
