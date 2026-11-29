@@ -6,6 +6,21 @@
   "screenshots": [],
   "versions": [
     {
+      "version": "0.3.13",
+      "capabilities": [
+        "storage.instance",
+        "market.read",
+        "market.chart",
+        "alerts.manage"
+      ],
+      "sizeBytes": 131991,
+      "sha256": "9718d604c98c29b34c604cac35451b6eed692df84072ceac9fd36a380441f328",
+      "minHostVersion": "0.5.15",
+      "releaseNotes": "- K 线窗口打开时若交易对目录尚未就绪，会自动重试报价订阅，目录恢复后接收实时 K 线。",
+      "status": "published",
+      "downloadUrl": "https://github.com/Cosmocraft996/SoulDesk-Widgets/releases/download/widget-market-v0.3.13/local.souldesk.market-0.3.13.zip"
+    },
+    {
       "version": "0.3.12",
       "capabilities": [
         "storage.instance",
