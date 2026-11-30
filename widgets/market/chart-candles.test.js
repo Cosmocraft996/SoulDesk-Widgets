@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {applyCandleQuote,confirmedRows,firstMissingCandle,mergeCandle} from './src/chart-candles.js';
+import {applyCandleQuote,candleGap,confirmedRows,firstMissingCandle,initialHistoryRetryAt,mergeCandle} from './src/chart-candles.js';
 
 const time=1795958760000;
 const snapshot={
@@ -28,10 +28,19 @@ test('实时推送和较旧快照交错时保留极值，成交量和收盘预�
   assert.equal(applyCandleQuote(live,trade('59809.00',12),{previewClose:true}),live);
 
   const delayed=mergeCandle(live,snapshot);
-  assert.deepEqual(delayed,{...snapshot,high:'59860.10',low:'59811.58'});
+  assert.equal(delayed,live);
   const corrected=mergeCandle(delayed,{...stream,low:'59806.10',high:'59863.04'});
   assert.equal(corrected.low,'59806.10');
   assert.equal(corrected.high,'59863.04');
+});
+
+test('最新 REST 成交量和收盘价不会被上一次推送覆盖，收盘后仍以最终值为准',()=>{
+  const previous={...snapshot,closed:false};
+  const latest={...snapshot,high:'59890',close:'59885',volume:'2.50'};
+  const rest=mergeCandle(previous,latest);
+  assert.equal(mergeCandle(rest,previous),latest);
+  const final={...latest,close:'59889',volume:'3',closed:true};
+  assert.equal(mergeCandle(rest,final),final);
 });
 
 test('收盘值覆盖临时极值，已收盘行忽略后续未收盘数据和报价',()=>{
@@ -68,4 +77,23 @@ test('补齐分段只跳过连续且收盘已确认的 K 线，空页和部分�
   assert.equal(firstMissingCandle([candle(0,true),candle(2,true)],time,time+3*step,step),time+step);
   assert.equal(firstMissingCandle([candle(0,true),candle(1,false),candle(2,true)],time,time+3*step,step),time+step);
   assert.equal(firstMissingCandle([candle(0,true),candle(1,true),candle(2,true),candle(3,true)],time,time+3*step,step),null);
+});
+
+test('冷启动只看到旧缓存和最新页时，识别中间缺失的完整 K 线',()=>{
+  const step=60_000;
+  const candle=(n,closed=true)=>({...snapshot,time:time+n*step,closeTime:time+(n+1)*step-1,closed});
+  assert.deepEqual(candleGap([candle(0),candle(1),candle(102),candle(103,false)],step),{
+    start:time+2*step,end:time+102*step
+  });
+  assert.deepEqual(candleGap([candle(0),candle(1,false),candle(2,false)],step),{
+    start:time+step,end:time+step
+  });
+  assert.equal(candleGap([candle(0),candle(1),candle(2,false)],step),null);
+});
+
+test('首屏历史在目录未就绪时提前重试，币安限流时保留正常等待',()=>{
+  const due=61_000;
+  assert.equal(initialHistoryRetryAt(new Error('DATA_UNAVAILABLE: 目录尚未确认该标的'),due,1000),3000);
+  assert.equal(initialHistoryRetryAt('DATA_UNAVAILABLE: 图表请求超时',due,1000),3000);
+  assert.equal(initialHistoryRetryAt('RATE_LIMITED: 币安行情限流',due,1000),due);
 });

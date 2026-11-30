@@ -1,7 +1,7 @@
 import {connectHost} from './host.js';
 import {indicatorTemplates,emaSeries} from './chart-indicators.js';
-import {applyCandleQuote,confirmedRows,firstMissingCandle,mergeCandle} from './chart-candles.js';
-import {maintainChartSubscription} from './chart-subscription.js';
+import {applyCandleQuote,candleGap,confirmedRows,firstMissingCandle,initialHistoryRetryAt,mergeCandle} from './chart-candles.js';
+import {maintainChartSubscription,usableChartQuote} from './chart-subscription.js';
 import {comparePrice,directionAtPrice} from './price.js';
 import {$,marketName,pair,marketId,quoteKey,quoteId,formatPrice,percentage,tone,timeText,element,canvasContext,drawLine,ruleStatus} from './market-ui.js';
 
@@ -59,10 +59,11 @@ let loading=false, flow=0, loadingHistory=false, historyDone=false, historyRetry
 let historyOptions=true, liveSupported=true, liveBusy=false, liveGeneration=null, liveLease=null;
 let liveRows=[], liveEvent=null, restSynced=false, nextSeriesAt=0, nextOiAt=0, lastLiveAt=0, gapStart=null, gapEnd=null;
 let rules=[], quotes=new Map(), editing=null, saving=false, draftSide='up', draftPrice=null, draftTouched=false;
+let quoteSnapshotAt=0;
 let ruleLabels=[], pendingLevel=null, rulesRequest=0;
 let draftId=null, autoSaveTimer=null, savePending=false, waitingForQuote=false;
 const sourceQuote=()=>quotes.get(quoteId(quoteKey(instrument,source)));
-const freshQuote=()=>{ const q=sourceQuote(); return q?.quality==='fresh'?q:null; };
+const freshQuote=()=>usableChartQuote(sourceQuote(),performance.now()-quoteSnapshotAt);
 const message=(id,value='')=>{ $(id).textContent=value; $(id).hidden=!value; };
 const fail=error=>message('chart-error',error?.message ?? String(error));
 const selectedTemplate=()=>Object.hasOwn(indicatorTemplates,templateId)?indicatorTemplates[templateId]:null;
@@ -186,6 +187,13 @@ function retainQuoteExtremes() {
   if (bars.length) bars[bars.length-1]=applyCandleQuote(bars.at(-1),freshQuote());
 }
 
+function includeGap(start,end) {
+  if (start>end) return;
+  if (gapEnd===null) nextSeriesAt=0;
+  gapStart=gapStart===null?start:Math.min(gapStart,start);
+  gapEnd=gapEnd===null?end:Math.max(gapEnd,end);
+}
+
 function releaseLive() {
   if (liveLease) void host.request('market.candleLive',{...liveLease,release:true}).catch(()=>{});
   liveLease=null;
@@ -233,15 +241,23 @@ async function loadSeries(reset=false,full=false) {
     if (generation!==flow) return;
     applyBars(confirmedRows(rows,stale));
     applyBars(liveRows);
+    if (missing===null&&!stale) {
+      const discovered=candleGap(bars,step);
+      if (discovered) includeGap(discovered.start,discovered.end);
+    }
     if (!stale) restSynced=true;
+    if (!restSynced&&stale) nextSeriesAt=initialHistoryRetryAt(warning,nextSeriesAt);
     if (missing!==null&&gapStart===missing&&gapEnd!==null) {
       gapStart=firstMissingCandle(bars,missing,gapEnd,step);
       if (gapStart===null) gapEnd=null;
       else if (!stale) nextSeriesAt=Date.now()+(gapStart===missing?10_000:1000);
     }
-    seriesWarning=stale?seriesFailure(warning):gapStart!==null?'正在补齐断线期间的 K 线':bars.length?'':'暂未取得 K 线';
+    seriesWarning=stale?seriesFailure(warning):gapStart!==null?'正在补齐缺失的 K 线':bars.length?'':'暂未取得 K 线';
   } catch(error) {
-    if (generation===flow) seriesWarning=seriesFailure(error);
+    if (generation===flow) {
+      seriesWarning=seriesFailure(error);
+      if (!restSynced) nextSeriesAt=initialHistoryRetryAt(error,nextSeriesAt);
+    }
   } finally {
     if (generation===flow) { loading=false; draw(); void loadOlder(true); }
   }
@@ -266,9 +282,8 @@ async function pollLive() {
     liveGeneration=next.connected?next.generation:null;
     if (!next.rows.length) return;
     const previous=bars.at(-1)?.time;
-    if (previous&&next.rows[0].time>previous+duration[period]&&gapStart===null) {
-      gapStart=previous;
-      nextSeriesAt=0;
+    if (previous&&next.rows[0].time>previous+duration[period]) {
+      includeGap(previous,next.rows.at(-1).time-duration[period]);
     }
     if (next.eventTime!==liveEvent) lastLiveAt=Date.now();
     liveEvent=next.eventTime;
@@ -282,9 +297,10 @@ async function pollLive() {
       gapStart=firstMissingCandle(bars,gapStart,gapEnd,duration[period]);
       if (gapStart===null) {
         gapEnd=null;
-        if (seriesWarning==='正在补齐断线期间的 K 线') seriesWarning='';
+        if (seriesWarning==='正在补齐缺失的 K 线') seriesWarning='';
       } else if (Date.now()>=nextSeriesAt) void loadSeries();
     }
+    if (!restSynced&&gapStart===null&&Date.now()>=nextSeriesAt) void loadSeries();
     draw();
   } catch(error) {
     if (/METHOD_NOT_FOUND|未知业务接口/.test(error.message)) liveSupported=false;
@@ -604,7 +620,7 @@ function explainDraft() {
   let hint;
   if (cross) {
     const side=condition==='cross-up'?'下方':'上方';
-    hint=`价格须从线的${side}触及或越过警报线。启用和重连后的首笔只建立基准。`;
+    hint=`价格须从线的${side}触及或越过警报线。启用时先建立基准。配套宿主可补报经成交记录核实的触发。`;
   } else if (direction) {
     const side=direction==='up'?'向上到价 ≥':'向下到价 ≤';
     hint=`${side}。启用或调整触发条件后，首笔有效报价已到价会提醒一次。`;
@@ -961,24 +977,34 @@ await host.ready();
 if (host.preview) $('chart-empty').textContent='隔离试加载';
 else {
   const restoredView=restoreChartView();
+  let subscriptionError;
+  const clearSubscriptionError=()=>{
+    if (subscriptionError&&$('chart-error').textContent===subscriptionError) message('chart-error');
+    subscriptionError=undefined;
+  };
   const subscribeQuotes=()=>host.subscribe(isPerp?[quoteKey(instrument),quoteKey(instrument,'mark')]:[quoteKey(instrument)],snapshot=>{
-    if (snapshot.error&&!snapshot.quotes) { fail(snapshot.error); return; }
+    if (snapshot.error&&!snapshot.quotes) {
+      quotes.clear();
+      subscriptionError=snapshot.error;
+      fail(snapshot.error);
+      explainDraft(); draw();
+      return;
+    }
+    clearSubscriptionError();
+    quoteSnapshotAt=performance.now();
     quotes=new Map(snapshot.quotes.map(q=>[quoteId(q.key),q]));
     retainQuoteExtremes();
     if (!$('chart-rule-form').hidden&&!editing&&!draftTouched&&!$('alert-threshold').value&&freshQuote()) $('alert-threshold').value=defaultThreshold(draftSide);
     if (waitingForQuote&&freshQuote()) queueDraftSave();
     explainDraft(); draw();
   });
-  let subscriptionError;
   const maintainQuotes=maintainChartSubscription(subscribeQuotes, error=>{
     subscriptionError=error?.message??String(error);
     fail(error);
-  }, ()=>{
-    if (subscriptionError&&$('chart-error').textContent===subscriptionError) message('chart-error');
-    subscriptionError=undefined;
-  });
+  }, clearSubscriptionError, query.get('chartSubscriptionRetry')==='1');
   const refreshRealtime=()=>{
     if (document.hidden) return;
+    if (sourceQuote()?.quality==='fresh'&&!freshQuote()) { explainDraft(); draw(); }
     void maintainQuotes();
     void pollLive();
   };

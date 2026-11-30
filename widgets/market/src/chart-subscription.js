@@ -1,6 +1,10 @@
 const retryDelay = 2000;
 
-export function maintainChartSubscription(subscribe, onError, onReady) {
+export function usableChartQuote(quote,elapsedMs) {
+  return quote?.quality==='fresh'&&Number.isFinite(quote.ageMs)&&quote.ageMs+elapsedMs<=10_000?quote:null;
+}
+
+export function maintainChartSubscription(subscribe, onError, onReady, retryTimeout=false) {
   let pending = false;
   let settled = false;
   let retryAt = 0;
@@ -11,8 +15,9 @@ export function maintainChartSubscription(subscribe, onError, onReady) {
     try {
       await subscribe();
     } catch (error) {
-      // 宿主尚未确认标的时没有分配订阅，可以安全地再试。
-      if ((error?.message ?? String(error)).startsWith('DATA_UNAVAILABLE:')) retryAt = now + retryDelay;
+      const message = error?.message ?? String(error);
+      // 配套宿主会复用同一行情详情会话中已创建的相同订阅。
+      if (message.startsWith('DATA_UNAVAILABLE:')||(retryTimeout&&message==='宿主请求超时')) retryAt = now + retryDelay;
       else settled = true;
       onError(error);
       return;
