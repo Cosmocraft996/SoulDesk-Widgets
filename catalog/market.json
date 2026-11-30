@@ -6,6 +6,21 @@
   "screenshots": [],
   "versions": [
     {
+      "version": "0.3.17",
+      "capabilities": [
+        "storage.instance",
+        "market.read",
+        "market.chart",
+        "alerts.manage"
+      ],
+      "sizeBytes": 136874,
+      "sha256": "7625fb7aca9390a45948594435c1ce5037b5d05c0955728cdc61ea6f349ae530",
+      "minHostVersion": "0.5.18",
+      "releaseNotes": "- 冷启动时币安目录尚未就绪，短暂等待后重新加载首屏历史 K 线。真正的交易所限流沿用原有等待。",
+      "status": "published",
+      "downloadUrl": "https://github.com/Cosmocraft996/SoulDesk-Widgets/releases/download/widget-market-v0.3.17/local.souldesk.market-0.3.17.zip"
+    },
+    {
       "version": "0.3.15",
       "capabilities": [
         "storage.instance",
