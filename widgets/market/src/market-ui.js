@@ -28,6 +28,27 @@ export const directionGlyph = value => value === 1 ? '▲ ' : value === -1 ? '�
 export const timeText = time => time ? new Date(time).toLocaleString('zh-CN',{hour12:false}) : '—';
 export const ruleStatus = ({rule,state}) => !rule.enabled ? '已暂停' : state.completed ? '单次已完成' : state.pending ? '冷却中待复核' : '监控中';
 
+export function chartRuleRows(rules) {
+  return rules.map(entry=>{
+    const {rule}=entry;
+    const condition=rule.condition==='cross'?(rule.direction==='up'?'上穿':'下穿'):(rule.direction==='up'?'≥':'≤');
+    return {
+      id:rule.id,
+      kind:rule.key.priceKind==='mark'?'标记':'成交',
+      price:`${condition} ${formatPrice(rule.threshold)}`,
+      status:ruleStatus(entry),
+    };
+  });
+}
+
+export function chartRuleLevels(rules,source) {
+  return rules.filter(({rule,state})=>rule.key.priceKind===source&&rule.enabled&&!state.completed).map(({rule})=>rule);
+}
+
+export function sameChartRuleLevels(previous,next) {
+  return previous.length===next.length&&previous.every((rule,index)=>rule.id===next[index].id&&rule.threshold===next[index].threshold);
+}
+
 export function element(tag, text, className) {
   const el=document.createElement(tag);
   if (text !== undefined) el.textContent=text;
@@ -39,9 +60,16 @@ export function canvasContext(canvas) {
   const {width,height}=canvas.getBoundingClientRect();
   if (width<2 || height<2) return null;
   const ratio=Math.min(devicePixelRatio || 1,2);
-  canvas.width=Math.round(width*ratio);
-  canvas.height=Math.round(height*ratio);
+  const pixelWidth=Math.round(width*ratio), pixelHeight=Math.round(height*ratio);
+  const resized=canvas.width!==pixelWidth||canvas.height!==pixelHeight;
+  if (canvas.width!==pixelWidth) canvas.width=pixelWidth;
+  if (canvas.height!==pixelHeight) canvas.height=pixelHeight;
   const ctx=canvas.getContext('2d');
+  if (!ctx) return null;
+  if (!resized) {
+    if (typeof ctx.reset==='function') ctx.reset();
+    else canvas.width=pixelWidth;
+  }
   ctx.scale(ratio,ratio);
   return {ctx,width,height};
 }

@@ -1,12 +1,34 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {applyCandleQuote,candleGap,confirmedRows,firstMissingCandle,initialHistoryRetryAt,mergeCandle} from './src/chart-candles.js';
+import {applyCandleQuote,candleGap,confirmedRows,firstMissingCandle,gapHistoryRetryAt,initialHistoryRetryAt,mergeCandle,mergeRows} from './src/chart-candles.js';
 
 const time=1795958760000;
 const snapshot={
   time,closeTime:time+59999,open:'59848.30',high:'59856.69',low:'59814.05',close:'59830.82',volume:'1.12'
 };
 const trade=(price,seconds)=>({price,sourceUtcMs:time+seconds*1000,quality:'fresh'});
+
+test('缺口补齐短重试，已知限流等待遵守服务端建议',()=>{
+  const now=1_000;
+  assert.equal(gapHistoryRetryAt(new Error('DATA_UNAVAILABLE: 图表请求超时'),301_000,now),11_000);
+  assert.equal(gapHistoryRetryAt('上次查询失败',61_000,now),11_000);
+  assert.equal(gapHistoryRetryAt('RATE_LIMITED: 币安行情限流，约 130 秒后重试',61_000,now),131_000);
+  assert.equal(gapHistoryRetryAt('HTTP 418',61_000,now),121_000);
+  assert.equal(gapHistoryRetryAt('HTTP 429',301_000,now),301_000);
+});
+
+test('相同 K 线保留序列缓存，字段变化和正式收盘仍替换序列',()=>{
+  const live={...snapshot,closed:false};
+  const existing=[live];
+  assert.equal(mergeRows(existing,[{...live}]),existing);
+  const updated=mergeRows(existing,[{...live,volume:'1.13'}]);
+  assert.notEqual(updated,existing);
+  assert.equal(updated[0].volume,'1.13');
+  const settled=mergeRows(updated,[{...updated[0],closed:true}]);
+  assert.equal(settled[0].closed,true);
+  assert.equal(mergeRows(settled,[live]),settled);
+  assert.equal(mergeRows(settled,[{...settled[0]}]),settled);
+});
 
 test('现货初次推送前，后续报价反弹不抬高同一根线已显示的最低价',()=>{
   let candle=applyCandleQuote(snapshot,trade('59811.58',6));
@@ -89,6 +111,20 @@ test('冷启动只看到旧缓存和最新页时，识别中间缺失的完整 K
     start:time+step,end:time+step
   });
   assert.equal(candleGap([candle(0),candle(1),candle(2,false)],step),null);
+});
+
+test('实时批次即使带着上次收到的旧线，仍识别中间两根和未确认的上一根',()=>{
+  const step=60_000;
+  const candle=(offset,closed)=>({...snapshot,time:time+offset*step,closeTime:time+(offset+1)*step-1,closed});
+  const earlier=candle(-120,true);
+  const live=candle(0,true);
+  assert.deepEqual(candleGap(mergeRows([earlier,live],[live,candle(3,false)]),step,1),{
+    start:time+step,end:time+2*step
+  });
+  assert.deepEqual(candleGap(mergeRows([earlier,candle(0,false)],[candle(1,false)]),step,1),{
+    start:time,end:time
+  });
+  assert.equal(candleGap([earlier,live,candle(1,false)],step,1),null);
 });
 
 test('首屏历史在目录未就绪时提前重试，币安限流时保留正常等待',()=>{

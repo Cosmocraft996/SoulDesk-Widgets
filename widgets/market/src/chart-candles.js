@@ -23,8 +23,38 @@ export function mergeCandle(previous,candle) {
   return preserveCandleExtremes(candle,previous.high,previous.low);
 }
 
-export function candleGap(rows,step) {
-  for (let index=1;index<rows.length;index++) {
+export function firstAt(rows,time) {
+  let left=0, right=rows.length;
+  while (left<right) {
+    const mid=Math.floor((left+right)/2);
+    if (rows[mid].time<time) left=mid+1; else right=mid;
+  }
+  return left;
+}
+
+export function mergeRows(existing,incoming,keepExisting=false) {
+  if (!incoming.length) return existing;
+  const start=firstAt(existing,incoming[0].time), end=firstAt(existing,incoming.at(-1).time+1);
+  const byTime=new Map(existing.slice(start,end).map(row=>[row.time,row]));
+  let changed=false;
+  for (const row of incoming) {
+    const previous=byTime.get(row.time);
+    if (previous?.closed===true&&row.closed!==true) continue;
+    if (keepExisting&&previous&&(previous.closed===true||row.closed!==true)) continue;
+    // 未收盘快照与推送可能交错，同一根线已观测的极值需要保留。
+    const next=previous?.open!==undefined&&row.open!==undefined?mergeCandle(previous,row):row;
+    if (previous===next) continue;
+    const fields=Object.keys(next);
+    if (previous&&fields.length===Object.keys(previous).length&&fields.every(key=>Object.hasOwn(previous,key)&&next[key]===previous[key])) continue;
+    byTime.set(row.time,next);
+    changed=true;
+  }
+  if (!changed) return existing;
+  return existing.slice(0,start).concat([...byTime.values()].sort((a,b)=>a.time-b.time),existing.slice(end));
+}
+
+export function candleGap(rows,step,from=0) {
+  for (let index=from+1;index<rows.length;index++) {
     const previous=rows[index-1], next=rows[index];
     if (next.time>previous.time+step||previous.closed!==true) {
       return {start:previous.time+(previous.closed===true?step:0),end:rows.at(-1).time-step};
@@ -37,10 +67,22 @@ export function initialHistoryRetryAt(error,due,now=Date.now()) {
   return (error?.message??String(error)).startsWith('DATA_UNAVAILABLE:')?Math.min(due,now+2000):due;
 }
 
+export function historyRateLimited(error) {
+  return /RATE_LIMITED\b|HTTP\s+(?:429|418)\b/i.test(error?.message??error??'');
+}
+
+export function gapHistoryRetryAt(error,due,now=Date.now()) {
+  if (!historyRateLimited(error)) return now+10_000;
+  const detail=error?.message??String(error);
+  const seconds=Number(detail.match(/(\d+)\s*秒后重试/)?.[1]);
+  if (Number.isSafeInteger(seconds)&&seconds>0) return now+seconds*1000;
+  return Math.max(due,now+(/HTTP\s+418\b/i.test(detail)?120_000:60_000));
+}
+
 export function firstMissingCandle(rows,start,end,step) {
   let expected=start;
-  for (const row of rows) {
-    if (row.time<expected) continue;
+  for (let index=firstAt(rows,start);index<rows.length;index++) {
+    const row=rows[index];
     if (expected>end||row.time!==expected||row.closed!==true) break;
     expected+=step;
   }

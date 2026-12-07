@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { maintainChartSubscription, usableChartQuote } from './src/chart-subscription.js';
+import { maintainChartSubscription, usableMarketQuote } from './src/chart-subscription.js';
 
 test('冷启动目录未就绪时按间隔重试，成功后保留一个报价订阅', async () => {
   const unavailable = new Error('DATA_UNAVAILABLE: 标的不在当前可交易目录，请等待目录刷新');
@@ -46,10 +46,11 @@ test('旧宿主无法复用迟到的订阅时，超时后不重复申请', async
 
 test('宿主快照中断后，报价按快照已有年龄与本地经过时间失效', () => {
   const quote = { quality:'fresh', ageMs:8_000, price:'90' };
-  assert.equal(usableChartQuote(quote,2_000),quote);
-  assert.equal(usableChartQuote(quote,2_001),null);
-  assert.equal(usableChartQuote({...quote,quality:'unavailable'},0),null);
-  assert.equal(usableChartQuote(undefined,0),null);
+  assert.equal(usableMarketQuote(quote,2_000),quote);
+  assert.equal(usableMarketQuote(quote,2_001),null);
+  assert.equal(usableMarketQuote({...quote,quality:'unavailable'},0),null);
+  assert.equal(usableMarketQuote({...quote,ageMs:undefined},0),null);
+  assert.equal(usableMarketQuote(undefined,0),null);
 });
 
 test('请求仍在等待时合并刷新，永久失败不重复申请订阅', async () => {

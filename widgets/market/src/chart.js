@@ -1,9 +1,9 @@
 import {connectHost} from './host.js';
-import {indicatorTemplates,emaSeries} from './chart-indicators.js';
-import {applyCandleQuote,candleGap,confirmedRows,firstMissingCandle,initialHistoryRetryAt,mergeCandle} from './chart-candles.js';
-import {maintainChartSubscription,usableChartQuote} from './chart-subscription.js';
+import {indicatorTemplates,emaSeries,chartBands} from './chart-indicators.js';
+import {applyCandleQuote,candleGap,confirmedRows,firstAt,firstMissingCandle,gapHistoryRetryAt,historyRateLimited,initialHistoryRetryAt,mergeRows} from './chart-candles.js';
+import {maintainChartSubscription,usableMarketQuote} from './chart-subscription.js';
 import {comparePrice,directionAtPrice} from './price.js';
-import {$,marketName,pair,marketId,quoteKey,quoteId,formatPrice,percentage,tone,timeText,element,canvasContext,drawLine,ruleStatus} from './market-ui.js';
+import {$,marketName,pair,marketId,quoteKey,quoteId,formatPrice,percentage,tone,timeText,element,canvasContext,drawLine,chartRuleRows,chartRuleLevels,sameChartRuleLevels} from './market-ui.js';
 
 const query=new URLSearchParams(location.search);
 const [,market,symbol,requestedSource]=query.get('page').split(':');
@@ -21,7 +21,9 @@ document.body.innerHTML=`<main class="market-chart"><div class="chart-toolbar"><
   <p id="chart-view-error" class="market-message" role="status" hidden></p>
   <div class="chart-layout"><section class="chart-data"><div class="chart-legend"><strong id="chart-market"></strong><span id="chart-ohlc"></span><span id="candle-change"></span><span id="chart-indicators"></span></div>
   <p id="chart-template-description" class="market-hint" hidden></p>
-  <div id="chart-stage"><canvas id="chart-canvas" role="img" aria-label="价格 K 线、成交量、指标和警报线"></canvas><div id="chart-empty" role="status">等待币安历史 K 线</div><button id="pick-alert" type="button" hidden>在此价位新建警报</button></div>
+  <div id="chart-stage"><canvas id="chart-canvas" role="img" aria-label="价格 K 线、成交量、指标和警报线"></canvas>
+  <div id="chart-crosshair" aria-hidden="true" hidden><i class="chart-crosshair-v"></i><i class="chart-crosshair-h"></i></div>
+  <div id="chart-empty" role="status">等待币安历史 K 线</div><button id="pick-alert" type="button" hidden>在此价位新建警报</button></div>
   <p id="chart-foot" class="market-hint">底部滚轮缩放时间 · 右轴滚轮缩放价格 · 拖动平移</p><p id="chart-save-status" class="market-hint" role="status" hidden></p></section>
   <aside class="chart-rules"><div class="dialog-head"><h2>价格警报 <small id="rules-count"></small></h2><button id="all-rules" type="button">全部警报</button></div>
   <div class="tool-row"><button id="alert-up" type="button">＋ 上方警报</button><button id="alert-down" type="button">＋ 下方警报</button></div>
@@ -44,6 +46,7 @@ const duration={ '1m':60000,'5m':300000,'15m':900000,'30m':1800000,'1h':3600000,
 const defaultVisible=64, rightPadding=3, pageSize=499;
 const indicators={ma:true,boll:true,oi:isPerp};
 const canvas=$('chart-canvas');
+const crosshair=$('chart-crosshair'), verticalCrosshair=crosshair.firstElementChild, horizontalCrosshair=crosshair.lastElementChild;
 const chartPeriod=$('chart-period');
 const chartTemplate=$('chart-template');
 for (const [id,{name}] of Object.entries(indicatorTemplates)) {
@@ -52,7 +55,7 @@ for (const [id,{name}] of Object.entries(indicatorTemplates)) {
   chartTemplate.append(option);
 }
 let period=chartPeriod.value, source=isPerp&&requestedSource==='mark'?'mark':'last', maPeriods=[...defaultMa], bars=[], interest=[], seriesWarning='', oiWarning='';
-let templateId=chartTemplate.value, emaCache=null, seriesReady=false;
+let templateId=chartTemplate.value, emaCache=null, bandsCache=null, seriesReady=false;
 $('chart-source').value=source;
 let visible=defaultVisible, offset=0, priceRange=null, cursor=null, drag=null, scale=null;
 let loading=false, flow=0, loadingHistory=false, historyDone=false, historyRetryAt=0, historyEndTime=null;
@@ -60,10 +63,10 @@ let historyOptions=true, liveSupported=true, liveBusy=false, liveGeneration=null
 let liveRows=[], liveEvent=null, restSynced=false, nextSeriesAt=0, nextOiAt=0, lastLiveAt=0, gapStart=null, gapEnd=null;
 let rules=[], quotes=new Map(), editing=null, saving=false, draftSide='up', draftPrice=null, draftTouched=false;
 let quoteSnapshotAt=0;
-let ruleLabels=[], pendingLevel=null, rulesRequest=0;
+let ruleLabels=[], pendingLevel=null, rulesRequest=0, renderedRules=null;
 let draftId=null, autoSaveTimer=null, savePending=false, waitingForQuote=false;
 const sourceQuote=()=>quotes.get(quoteId(quoteKey(instrument,source)));
-const freshQuote=()=>usableChartQuote(sourceQuote(),performance.now()-quoteSnapshotAt);
+const freshQuote=()=>usableMarketQuote(sourceQuote(),performance.now()-quoteSnapshotAt);
 const message=(id,value='')=>{ $(id).textContent=value; $(id).hidden=!value; };
 const fail=error=>message('chart-error',error?.message ?? String(error));
 const selectedTemplate=()=>Object.hasOwn(indicatorTemplates,templateId)?indicatorTemplates[templateId]:null;
@@ -134,32 +137,13 @@ for (const key of Object.keys(indicators)) $(`toggle-${key}`).onclick=()=>{
 
 const clamp=(value,min,max)=>Math.max(min,Math.min(max,value));
 
-function firstAt(rows,time) {
-  let left=0, right=rows.length;
-  while (left<right) {
-    const mid=Math.floor((left+right)/2);
-    if (rows[mid].time<time) left=mid+1; else right=mid;
-  }
-  return left;
-}
-
-function mergeRows(existing,incoming,keepExisting=false) {
-  if (!incoming.length) return existing;
-  const start=firstAt(existing,incoming[0].time), end=firstAt(existing,incoming.at(-1).time+1);
-  const byTime=new Map(existing.slice(start,end).map(row=>[row.time,row]));
-  for (const row of incoming) {
-    const previous=byTime.get(row.time);
-    if (previous?.closed===true&&row.closed!==true) continue;
-    if (keepExisting&&previous&&(previous.closed===true||row.closed!==true)) continue;
-    // 未收盘快照与推送可能交错，同一根线已观测的极值需要保留。
-    byTime.set(row.time,previous?.open!==undefined&&row.open!==undefined?mergeCandle(previous,row):row);
-  }
-  return existing.slice(0,start).concat([...byTime.values()].sort((a,b)=>a.time-b.time),existing.slice(end));
-}
-
 function seriesFailure(error) {
-  return /RATE_LIMITED\b|HTTP\s+(?:429|418)\b/i.test(error?.message??error??'')
-    ? '币安限流，稍后自动重试':'上次 K 线更新失败';
+  return historyRateLimited(error)?'币安限流，稍后自动重试':'上次 K 线更新失败';
+}
+
+function retrySeries(error) {
+  if (historyRateLimited(error)||(gapStart!==null&&gapEnd!==null)) nextSeriesAt=gapHistoryRetryAt(error,nextSeriesAt);
+  else if (!restSynced) nextSeriesAt=initialHistoryRetryAt(error,nextSeriesAt);
 }
 
 function oldestOffset(earliest=bars[0].time) {
@@ -176,15 +160,40 @@ function initialLimit() {
 }
 
 function applyBars(rows) {
-  const previousLatest=bars.at(-1)?.time;
+  const previous=bars, previousLatest=previous.at(-1)?.time;
   bars=mergeRows(bars,rows);
   retainQuoteExtremes();
   if (previousLatest&&offset>rightPadding) offset+=(bars.at(-1).time-previousLatest)/duration[period];
+  return bars!==previous;
 }
 
 function retainQuoteExtremes() {
   // 只保留成交极值，最新价仍随当前报价的新鲜度显示。
-  if (bars.length) bars[bars.length-1]=applyCandleQuote(bars.at(-1),freshQuote());
+  const latest=bars.at(-1), next=applyCandleQuote(latest,freshQuote());
+  if (next===latest) return false;
+  bars=bars.with(bars.length-1,next);
+  return true;
+}
+
+let drawPending=false, hoverPending=false;
+function scheduleDraw() {
+  if (drawPending||document.hidden) return;
+  drawPending=true;
+  requestAnimationFrame(()=>{
+    if (!drawPending) return;
+    drawPending=false;
+    if (!document.hidden) draw();
+  });
+}
+
+function scheduleHover() {
+  if (hoverPending||drawPending||document.hidden) return;
+  hoverPending=true;
+  requestAnimationFrame(()=>{
+    if (!hoverPending) return;
+    hoverPending=false;
+    if (!document.hidden&&!drawPending) paintHover();
+  });
 }
 
 function includeGap(start,end) {
@@ -204,7 +213,7 @@ async function loadSeries(reset=false,full=false) {
   if (reset) {
     releaseLive();
     flow++; bars=[]; interest=[]; seriesWarning=''; oiWarning='';
-    emaCache=null;
+    emaCache=bandsCache=null;
     liveRows=[]; liveEvent=null; liveGeneration=null; restSynced=false; gapStart=null; gapEnd=null; nextSeriesAt=0; nextOiAt=0; lastLiveAt=0;
     loadingHistory=false; historyDone=false; historyRetryAt=0; historyEndTime=null;
     resetView(visible); draw();
@@ -246,17 +255,17 @@ async function loadSeries(reset=false,full=false) {
       if (discovered) includeGap(discovered.start,discovered.end);
     }
     if (!stale) restSynced=true;
-    if (!restSynced&&stale) nextSeriesAt=initialHistoryRetryAt(warning,nextSeriesAt);
     if (missing!==null&&gapStart===missing&&gapEnd!==null) {
       gapStart=firstMissingCandle(bars,missing,gapEnd,step);
       if (gapStart===null) gapEnd=null;
       else if (!stale) nextSeriesAt=Date.now()+(gapStart===missing?10_000:1000);
     }
+    if (stale) retrySeries(warning);
     seriesWarning=stale?seriesFailure(warning):gapStart!==null?'正在补齐缺失的 K 线':bars.length?'':'暂未取得 K 线';
   } catch(error) {
     if (generation===flow) {
       seriesWarning=seriesFailure(error);
-      if (!restSynced) nextSeriesAt=initialHistoryRetryAt(error,nextSeriesAt);
+      retrySeries(error);
     }
   } finally {
     if (generation===flow) { loading=false; draw(); void loadOlder(true); }
@@ -281,27 +290,30 @@ async function pollLive() {
     }
     liveGeneration=next.connected?next.generation:null;
     if (!next.rows.length) return;
-    const previous=bars.at(-1)?.time;
-    if (previous&&next.rows[0].time>previous+duration[period]) {
-      includeGap(previous,next.rows.at(-1).time-duration[period]);
-    }
+    const previous=bars.at(-1)?.time, step=duration[period];
     if (next.eventTime!==liveEvent) lastLiveAt=Date.now();
     liveEvent=next.eventTime;
     liveRows=next.rows;
-    applyBars(liveRows);
+    const changed=applyBars(liveRows), previousWarning=seriesWarning;
+    if (changed) {
+      // 检查新推送涉及的尾段。连接未换代时也可能漏掉已收盘数据。
+      const from=firstAt(bars,Math.min(previous??Infinity,liveRows[0].time));
+      const discovered=candleGap(bars,step,from);
+      if (discovered) includeGap(discovered.start,discovered.end);
+    }
     if (gapStart!==null) {
       if (gapEnd===null) {
-        gapEnd=next.rows.at(-1).time-duration[period];
+        gapEnd=next.rows.at(-1).time-step;
         nextSeriesAt=0;
       }
-      gapStart=firstMissingCandle(bars,gapStart,gapEnd,duration[period]);
+      gapStart=firstMissingCandle(bars,gapStart,gapEnd,step);
       if (gapStart===null) {
         gapEnd=null;
         if (seriesWarning==='正在补齐缺失的 K 线') seriesWarning='';
       } else if (Date.now()>=nextSeriesAt) void loadSeries();
     }
     if (!restSynced&&gapStart===null&&Date.now()>=nextSeriesAt) void loadSeries();
-    draw();
+    if (changed||previousWarning!==seriesWarning) scheduleDraw();
   } catch(error) {
     if (/METHOD_NOT_FOUND|未知业务接口/.test(error.message)) liveSupported=false;
   } finally { liveBusy=false; }
@@ -345,11 +357,11 @@ async function loadOlder(emaOnly=false) {
   const endTime=historyEndTime??bars[0].time-1, earliest=endTime+1;
   const distance=oldestOffset(earliest)-offset;
   if (!needsEmaHistory(distance)&&(emaOnly||distance>Math.max(32,visible/2))) return;
-  if (endTime<=0) { historyDone=true; draw(); return; }
+  if (endTime<=0) { historyDone=true; scheduleDraw(); return; }
   const generation=flow;
   // 限流时返回的缓存可先绘制，分页位置在这一页确认后才前移。
   historyEndTime=endTime;
-  loadingHistory=true; historyRetryAt=0; draw();
+  loadingHistory=true; historyRetryAt=0; scheduleDraw();
   let fullPage=false;
   try {
     const {rows,stale}=await host.request('market.candles',{key:quoteKey(instrument,source),interval:period,limit:pageSize,endTime});
@@ -372,7 +384,7 @@ async function loadOlder(emaOnly=false) {
   } finally {
     if (generation===flow) {
       loadingHistory=false;
-      draw();
+      scheduleDraw();
       if (fullPage) void loadOlder(true);
     }
   }
@@ -380,18 +392,6 @@ async function loadOlder(emaOnly=false) {
 
 function activeBar(last) {
   return applyCandleQuote(last,freshQuote(),{previewClose:true});
-}
-function overlays(data, first, last, length, deviations=false) {
-  const closes=data.map(row=>Number(row.close));
-  return closes.slice(first,last).map((_,i)=>{
-    const end=first+i+1;
-    if (end<length) return null;
-    const slice=closes.slice(end-length,end);
-    const mean=slice.reduce((a,b)=>a+b,0)/length;
-    if (!deviations) return mean;
-    const variance=slice.reduce((out,p)=>out+(p-mean)**2,0)/length;
-    return {mean,upper:mean+2*Math.sqrt(variance),lower:mean-2*Math.sqrt(variance)};
-  });
 }
 function emaChannels(template, first, last) {
   const latest=bars.at(-1), live=activeBar(latest);
@@ -413,10 +413,49 @@ const clock=new Intl.DateTimeFormat('zh-CN',{hour:'2-digit',minute:'2-digit',hou
 const calendar=new Intl.DateTimeFormat('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false});
 const date=new Intl.DateTimeFormat('zh-CN',{month:'2-digit',day:'2-digit'});
 
+let renderedIndicatorLegend=null;
+function renderIndicatorLegend(labels) {
+  const signature=JSON.stringify(labels);
+  if (signature===renderedIndicatorLegend) return;
+  renderedIndicatorLegend=signature;
+  $('chart-indicators').replaceChildren(...labels.map(([text,color])=>{
+    const label=element('span',text);
+    if (color) label.style.color=color;
+    return label;
+  }));
+}
+
+let hoverView=null, legendFocus=null;
+function paintHover() {
+  hoverPending=false;
+  let focus=hoverView?.rows.at(-1)??null;
+  const plot=hoverView?.plot;
+  const hovering=focus&&cursor&&cursor.x>=plot.left&&cursor.x<=plot.right&&cursor.y>=plot.top&&cursor.y<=plot.bottom;
+  crosshair.hidden=!hovering;
+  if (hovering) {
+    const {rows,x,step}=hoverView;
+    focus=rows.reduce((a,b)=>Math.abs(x(a.time)-cursor.x)<Math.abs(x(b.time)-cursor.x)?a:b);
+    const focusX=x(focus.time), crossX=Math.abs(focusX-cursor.x)<=step/2?focusX:cursor.x;
+    verticalCrosshair.style.transform=`translate(${crossX}px,${plot.top}px)`;
+    horizontalCrosshair.style.transform=`translate(${plot.left}px,${cursor.y}px)`;
+  }
+  if (focus===legendFocus) return;
+  legendFocus=focus;
+  const ohlc=$('chart-ohlc'), changeLabel=$('candle-change');
+  if (!focus) { ohlc.textContent=''; ohlc.title=''; changeLabel.textContent=''; return; }
+  ohlc.textContent=[['开',focus.open],['高',focus.high],['低',focus.low],['收',focus.close]].map(([label,p])=>`${label} ${formatPrice(p)}`).join('　');
+  ohlc.title=timeText(focus.time);
+  const change=(Number(focus.close)/Number(focus.open)-1)*100;
+  changeLabel.textContent=`涨跌 ${percentage(change)}`;
+  changeLabel.className=tone(change);
+}
+
 function draw() {
+  drawPending=false;
   ruleLabels=[];
+  hoverView=null;
   const context=canvasContext(canvas);
-  if (!context) { scale=null; return; }
+  if (!context) { scale=null; paintHover(); return; }
   const {ctx,width,height}=context;
   const tf=duration[period], showVolume=source==='last', showOi=indicators.oi&&isPerp;
   const template=activeTemplate();
@@ -428,21 +467,21 @@ function draw() {
     historyDone&&bars.length&&oldestOffset()-offset<1?'已到最早可用 K 线':'';
   $('chart-foot').textContent=[(bars.length&&seriesWarning)||'底部滚轮缩放时间 · 右轴滚轮缩放价格 · 拖动平移 · 右键选价',
     historyStatus,showOi&&oiWarning?'OI 更新失败':showOi&&period==='1m'?'OI 每 5 分钟采样':''].filter(Boolean).join(' · ');
-  if (!bars.length || width<120 || height<135) { scale=null; $('chart-ohlc').textContent=''; $('candle-change').textContent=''; $('chart-indicators').textContent=''; return; }
+  if (!bars.length || width<120 || height<135) { scale=null; paintHover(); renderIndicatorLegend([]); return; }
   const plot={left:12,right:width-98,top:16,axis:height-26};
   const volumeHeight=showVolume?62:0, oiHeight=showOi?80:0;
   plot.bottom=plot.axis-10-volumeHeight-oiHeight;
-  if (plot.bottom-plot.top<35) { scale=null; return; }
+  if (plot.bottom-plot.top<35) { scale=null; paintHover(); return; }
   const slots=visible+rightPadding, step=(plot.right-plot.left)/slots;
   const latestTime=bars.at(-1).time;
   const maxTime=latestTime+(rightPadding+.5-offset)*tf, minTime=maxTime-slots*tf;
   const first=firstAt(bars,minTime-tf*.325), last=firstAt(bars,maxTime+tf*.325);
-  const warmup=Math.max(0,first-Math.max(20,...maPeriods)+1);
-  const data=bars.slice(warmup,last), start=first-warmup, end=data.length;
-  if (end&&last===bars.length) data[end-1]=activeBar(data[end-1]);
-  const rows=data.slice(start);
-  const ma=!template&&indicators.ma?maPeriods.map(length=>overlays(data,start,end,length)):[];
-  const boll=!template&&indicators.boll?overlays(data,start,end,20,true):[];
+  const rows=bars.slice(first,last);
+  if (rows.length&&last===bars.length) rows[rows.length-1]=activeBar(rows.at(-1));
+  bandsCache=template?null:chartBands(bandsCache,bars,{
+    first,last,interval:tf,periods:indicators.ma?maPeriods:null,showBoll:indicators.boll,close:rows.at(-1)?.close,
+  });
+  const ma=bandsCache?.ma??[], boll=bandsCache?.boll??[];
   const ema=template?emaChannels(template,first,last):[];
   if (rows.length&&template&&ema.some(({long})=>long.every(value=>value===null))) {
     $('chart-foot').textContent+=` · 部分通道需要更多日线历史，最长需 ${template.minimumBars} 根连续日线`;
@@ -453,10 +492,10 @@ function draw() {
   for (const {short,long} of ema) rangeValues.push(...short.filter(p=>p!==null),...long.filter(p=>p!==null));
   const rawLow=Math.min(...rangeValues), rawHigh=Math.max(...rangeValues), spread=rawHigh-rawLow || rawHigh*.004;
   const draft=$('chart-rule-form').hidden?null:Number($('alert-threshold').value)||null;
-  const onSource=rules.filter(({rule,state})=>rule.key.priceKind===source&&rule.enabled&&!state.completed);
+  const onSource=chartRuleLevels(rules,source);
   const moving=drag?.rule ? drag : pendingLevel;
   const alertPrice=rule=>moving?.id===rule.id ? moving.threshold : rule.threshold;
-  const near=[draft,...onSource.map(({rule})=>Number(alertPrice(rule)))].filter(p=>p!==null&&p>=rawLow-spread*.45&&p<=rawHigh+spread*.45);
+  const near=[draft,...onSource.map(rule=>Number(alertPrice(rule)))].filter(p=>p!==null&&p>=rawLow-spread*.45&&p<=rawHigh+spread*.45);
   const fixedRange=drag?.rule||drag?.line?drag.axis:priceRange;
   const low=fixedRange?.low ?? Math.max(0,Math.min(rawLow,...near)-spread*.12);
   const high=fixedRange?.high ?? Math.max(rawHigh,...near)+spread*.13;
@@ -491,7 +530,7 @@ function draw() {
     values.forEach((value,i)=>{
       if (value===null) { started=false; return; }
       const nextX=x(rows[i].time), nextY=y(value);
-      if (started) ctx.lineTo(nextX,nextY); else ctx.moveTo(nextX,nextY);
+      if (started&&rows[i].time-rows[i-1].time===tf) ctx.lineTo(nextX,nextY); else ctx.moveTo(nextX,nextY);
       started=true;
     });
     ctx.stroke();
@@ -534,15 +573,13 @@ function draw() {
     }
     ctx.restore();
   }
-  const labels=ma.map((_,i)=>{ const el=element('span',`MA${maPeriods[i]}`); el.style.color=maColors[i]; return el; });
-  if (boll.length) labels.push(element('span','BOLL 20 / 2'));
+  const labels=ma.map((_,i)=>[`MA${maPeriods[i]}`,maColors[i]]);
+  if (boll.length) labels.push(['BOLL 20 / 2']);
   for (const {periods,color,long} of ema) {
     if (!long.some(value=>value!==null)) continue;
-    const label=element('span',`EMA ${periods.join('/')}`);
-    label.style.color=color;
-    labels.push(label);
+    labels.push([`EMA ${periods.join('/')}`,color]);
   }
-  $('chart-indicators').replaceChildren(...labels);
+  renderIndicatorLegend(labels);
 
   if (showOi) {
     const top=plot.bottom+volumeHeight+11;
@@ -562,7 +599,7 @@ function draw() {
     }
   }
   const occupied=[];
-  function level(p,text,color,dash,rule=null) {
+  function level(p,text,color,dash,ruleId=null) {
     if (p<low||p>high) return;
     const lineY=y(p);
     drawLine(ctx,plot.left,lineY,plot.right,lineY,color,dash);
@@ -574,30 +611,21 @@ function draw() {
     if (labelY!==lineY) drawLine(ctx,plot.right,lineY,left,labelY,color);
     ctx.fillStyle=color;ctx.fillRect(left,top,width,16);
     ctx.fillStyle='#121819';ctx.fillText(text,plot.right+8,labelY,82);
-    if (rule) ruleLabels.push({left,top,right:left+width,bottom:top+16,rule});
+    if (ruleId!==null) ruleLabels.push({left,top,right:left+width,bottom:top+16,ruleId});
   }
-  for (const {rule} of onSource) {
+  for (const rule of onSource) {
     const threshold=alertPrice(rule);
-    level(Number(threshold),formatPrice(threshold),moving?.id===rule.id||editing?.id===rule.id?'#edbc77':'#b9986d',[3,5],rule);
+    level(Number(threshold),formatPrice(threshold),moving?.id===rule.id||editing?.id===rule.id?'#edbc77':'#b9986d',[3,5],rule.id);
   }
-  if (draft&&draft>0&&!onSource.some(({rule})=>rule.id===editing?.id&&Number(rule.threshold)===draft)) {
+  if (draft&&draft>0&&!onSource.some(rule=>rule.id===editing?.id&&Number(rule.threshold)===draft)) {
     level(draft,formatPrice($('alert-threshold').value),'#edbc77',[5,4]);
   }
   const live=freshQuote();
   if (live&&latestTime<=maxTime) level(Number(live.price),formatPrice(live.price),'#76c9af',[2,4]);
-  let focus=rows.at(-1);
-  if (focus&&cursor&&cursor.x>=plot.left&&cursor.x<=plot.right&&cursor.y>=plot.top&&cursor.y<=plot.bottom) {
-    focus=rows.reduce((a,b)=>Math.abs(x(a.time)-cursor.x)<Math.abs(x(b.time)-cursor.x)?a:b);
-    const focusX=x(focus.time), crossX=Math.abs(focusX-cursor.x)<=step/2?focusX:cursor.x;
-    drawLine(ctx,crossX,plot.top,crossX,plot.axis,'#758783',[3,4]);
-    drawLine(ctx,plot.left,cursor.y,plot.right,cursor.y,'#758783',[3,4]);
-  }
-  if (!focus) { $('chart-ohlc').textContent=''; $('chart-ohlc').title=''; $('candle-change').textContent=''; return; }
-  $('chart-ohlc').textContent=[['开',focus.open],['高',focus.high],['低',focus.low],['收',focus.close]].map(([label,p])=>`${label} ${formatPrice(p)}`).join('　');
-  $('chart-ohlc').title=timeText(focus.time);
-  const change=(Number(focus.close)/Number(focus.open)-1)*100;
-  $('candle-change').textContent=`涨跌 ${percentage(change)}`;
-  $('candle-change').className=tone(change);
+  hoverView={rows,plot,x,step};
+  verticalCrosshair.style.height=`${plot.axis-plot.top}px`;
+  horizontalCrosshair.style.width=`${plot.right-plot.left}px`;
+  paintHover();
 }
 
 function explainDraft() {
@@ -675,27 +703,33 @@ function clearDraft() {
   renderRules(); draw();
 }
 function renderRules() {
-  $('rules-count').textContent=`${rules.length} 条`;
-  $('instrument-rules').replaceChildren();
-  for (const entry of rules) {
-    const {rule}=entry, button=element('button');
-    button.type='button'; button.disabled=saving; button.dataset.selected=String(rule.id===editing?.id);
-    const condition=rule.condition==='cross'?(rule.direction==='up'?'上穿':'下穿'):(rule.direction==='up'?'≥':'≤');
-    button.append(element('span',rule.key.priceKind==='mark'?'标记':'成交'),element('strong',`${condition} ${formatPrice(rule.threshold)}`),element('small',ruleStatus(entry)));
+  const rows=chartRuleRows(rules);
+  const signature=JSON.stringify([saving,editing?.id,rows]);
+  if (signature===renderedRules) return;
+  renderedRules=signature;
+  $('rules-count').textContent=`${rows.length} 条`;
+  const list=$('instrument-rules');
+  list.replaceChildren();
+  for (const {id,kind,price,status} of rows) {
+    const button=element('button');
+    button.type='button'; button.disabled=saving; button.dataset.selected=String(id===editing?.id);
+    button.append(element('span',kind),element('strong',price),element('small',status));
     button.onclick=()=>void afterDraftSave(()=>{
-      const latest=rules.find(entry=>entry.rule.id===rule.id)?.rule;
+      const latest=rules.find(entry=>entry.rule.id===id)?.rule;
       if (latest) editRule(latest);
     });
-    $('instrument-rules').append(button);
+    list.append(button);
   }
-  if (!rules.length) $('instrument-rules').textContent='暂无警报';
+  if (!rows.length) list.textContent='暂无警报';
 }
 async function readRules() {
   const request=++rulesRequest;
   const listed=await host.request('alerts.list');
   if (request!==rulesRequest) return;
+  const previousLevels=chartRuleLevels(rules,source);
   rules=listed.filter(({rule})=>marketId(rule.key)===marketId(instrument));
-  renderRules(); draw();
+  renderRules();
+  if (!sameChartRuleLevels(previousLevels,chartRuleLevels(rules,source))) draw();
 }
 function confirmAction(text) {
   const dialog=$('rule-confirm'); $('rule-confirm-text').textContent=text; dialog.returnValue='cancel';
@@ -836,7 +870,10 @@ chartTemplate.onchange=()=>{
 };
 $('chart-reset').onclick=()=>{ resetView(); draw(); };
 const point=event=>{ const rect=canvas.getBoundingClientRect(); return {x:event.clientX-rect.left,y:event.clientY-rect.top}; };
-const ruleAt=({x,y})=>ruleLabels.find(label=>x>=label.left&&x<=label.right&&y>=label.top&&y<=label.bottom)?.rule;
+function ruleAt({x,y}) {
+  const label=ruleLabels.find(label=>x>=label.left&&x<=label.right&&y>=label.top&&y<=label.bottom);
+  if (label) return rules.find(({rule})=>rule.id===label.ruleId)?.rule;
+}
 function chartZone({x,y}) {
   if (!scale||y<scale.top) return '';
   if (x>=scale.right&&y<=scale.bottom) return 'price';
@@ -945,7 +982,7 @@ canvas.onpointermove=event=>{
     }
     if (drag.zone!=='price'&&dx>0) void loadOlder();
   }
-  draw();
+  if (drag) scheduleDraw(); else scheduleHover();
 };
 canvas.onpointerup=event=>{
   if (event.pointerId!==drag?.pointerId) return;
@@ -963,7 +1000,7 @@ canvas.onpointerup=event=>{
   updateChartCursor(at);
   draw();
 };
-canvas.onpointerleave=()=>{ cursor=null; if (!drag) canvas.removeAttribute('data-chart-cursor'); draw(); };
+canvas.onpointerleave=()=>{ cursor=null; if (!drag) canvas.removeAttribute('data-chart-cursor'); paintHover(); };
 function cancelPointer(event) {
   if (event.pointerId!==drag?.pointerId) return;
   if (drag.line) $('alert-threshold').value=drag.draftBefore;
@@ -982,21 +1019,36 @@ else {
     if (subscriptionError&&$('chart-error').textContent===subscriptionError) message('chart-error');
     subscriptionError=undefined;
   };
+  let previousQuoteView;
+  const refreshQuoteView=(changed=false)=>{
+    if (document.hidden) return;
+    const view=JSON.stringify([source,sourceQuote()?.price,freshQuote()?.price,activeBar(bars.at(-1))?.close]);
+    if (changed||view!==previousQuoteView) {
+      previousQuoteView=view;
+      explainDraft();
+      scheduleDraw();
+    }
+  };
   const subscribeQuotes=()=>host.subscribe(isPerp?[quoteKey(instrument),quoteKey(instrument,'mark')]:[quoteKey(instrument)],snapshot=>{
     if (snapshot.error&&!snapshot.quotes) {
       quotes.clear();
-      subscriptionError=snapshot.error;
-      fail(snapshot.error);
-      explainDraft(); draw();
+      if (subscriptionError!==snapshot.error) {
+        subscriptionError=snapshot.error;
+        fail(snapshot.error);
+      }
+      refreshQuoteView();
       return;
     }
     clearSubscriptionError();
     quoteSnapshotAt=performance.now();
     quotes=new Map(snapshot.quotes.map(q=>[quoteId(q.key),q]));
-    retainQuoteExtremes();
-    if (!$('chart-rule-form').hidden&&!editing&&!draftTouched&&!$('alert-threshold').value&&freshQuote()) $('alert-threshold').value=defaultThreshold(draftSide);
+    let changed=retainQuoteExtremes();
+    if (!$('chart-rule-form').hidden&&!editing&&!draftTouched&&!$('alert-threshold').value&&freshQuote()) {
+      $('alert-threshold').value=defaultThreshold(draftSide);
+      changed=true;
+    }
     if (waitingForQuote&&freshQuote()) queueDraftSave();
-    explainDraft(); draw();
+    refreshQuoteView(changed);
   });
   const maintainQuotes=maintainChartSubscription(subscribeQuotes, error=>{
     subscriptionError=error?.message??String(error);
@@ -1004,7 +1056,7 @@ else {
   }, clearSubscriptionError, query.get('chartSubscriptionRetry')==='1');
   const refreshRealtime=()=>{
     if (document.hidden) return;
-    if (sourceQuote()?.quality==='fresh'&&!freshQuote()) { explainDraft(); draw(); }
+    refreshQuoteView();
     void maintainQuotes();
     void pollLive();
   };
@@ -1033,7 +1085,7 @@ else {
   },5000);
   document.addEventListener('visibilitychange',()=>{
     if (document.hidden) releaseLive();
-    else { refreshRealtime(); refreshInterest(); }
+    else { refreshRealtime(); refreshInterest(); refreshQuoteView(true); }
   });
   window.addEventListener('pagehide',releaseLive);
   setInterval(()=>void readRules().catch(fail),7500);

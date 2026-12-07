@@ -23,6 +23,7 @@ export function observeMinute(previous, quote) {
   if (quote.quality !== 'fresh' || !Number.isFinite(quote.sourceUtcMs)) return null;
   const time = quote.sourceUtcMs;
   const last = previous?.samples.at(-1);
+  if (last?.time === time && last.price === quote.price && previous.generation === quote.generation) return previous;
   const samples = last && previous.generation === quote.generation && last.time <= time ? previous.samples : [];
   if (samples.at(-1)?.time === time) samples[samples.length - 1].price = quote.price;
   else samples.push({ time, price: quote.price });

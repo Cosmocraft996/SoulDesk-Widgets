@@ -1,5 +1,8 @@
 import {connectHost} from './host.js';
+import {QUOTE_FRESH_MS,usableMarketQuote} from './chart-subscription.js';
 import {observeMinute} from './price.js';
+import {createPanelSubscription} from './panel-subscription.js';
+import {trendWindow} from './panel-trend.js';
 import {$,marketId,marketName,pair,quoteKey,quoteId,percentage,tone,timeText,element,canvasContext,drawLine,formatQuote} from './market-ui.js';
 
 const ranges = [
@@ -11,7 +14,8 @@ const ranges = [
 const sizeWidths={small:320,medium:430,large:540};
 const statusText={connected:'在线',connecting:'连接中',reconnecting:'恢复中',idle:'未订阅',stopped:'已停止'};
 const host = await connectHost();
-const isDetail=new URLSearchParams(location.search).get('role')==='details';
+const query=new URLSearchParams(location.search);
+const isDetail=query.get('role')==='details';
 document.body.className='market-body';
 document.body.innerHTML=`<main class="market-panel"><div class="market-top"><span>币安</span><button id="panel-more" type="button" aria-label="警报和历史" aria-expanded="false">⋯</button></div>
   <div class="panel-tools"><h1 id="watch-title">市场观察</h1><div class="tool-row"><button id="show-list" type="button">列表</button><button id="show-grid" type="button">网格</button><button class="market-accent" id="watch-add" type="button">＋ 添加</button></div></div>
@@ -26,15 +30,36 @@ document.body.innerHTML=`<main class="market-panel"><div class="market-top"><spa
   <p id="watch-hint" class="market-hint"></p><p id="watch-error" class="market-message" role="alert" hidden></p><div class="tool-row"><button id="move-up" type="button">上移</button><button id="move-down" type="button">下移</button><button id="watch-remove" type="button">移出</button><button id="watch-save" class="market-accent" type="submit">保存</button></div></form></dialog>`;
 
 const message = (id,text='') => { $(id).textContent=text; $(id).hidden=!text; };
-const report = error => message('panel-message',error?.message ?? String(error ?? ''));
+let panelMessageSource;
+const report = (error,source='panel') => {
+  panelMessageSource=source;
+  message('panel-message',error?.message ?? String(error ?? ''));
+};
+const clearQuoteError=()=>{ if (panelMessageSource==='quotes') report(); };
 let items=[], catalog=new Map(), rules=[], quotes=new Map(), marketTickers={}, marketStatus={};
 let minuteQuotes=new Map();
-let layout='list', range=ranges[1], unsubscribe, editing=null, dragging=null, saving=false, refreshing=false, quoteRun=0;
+let quoteSnapshotAt=0, quoteExpiryTimer;
+let layout='list', range=ranges[1], editing=null, dragging=null, saving=false;
+let catalogVersion=null, directoryRequest=null, infoRequest=null;
 const history=new Map();
-const historyPending=new Set();
+const emptyHistory=[];
+let historyLoading=false, historyRevision=0;
 let scrollHistoryTimer, historyOptions=true;
 const rowMap=new Map();
 const root=$('watch-rows');
+const rowVisibility=new IntersectionObserver(entries=>{
+  let needsPaint=false;
+  for (const {target,isIntersecting} of entries) {
+    const row=rowMap.get(target.dataset.item);
+    if (row?.row!==target||row.visible===isIntersecting) continue;
+    row.visible=isIntersecting;
+    if (isIntersecting) {
+      row.paintKey=row.linesKey=null;
+      needsPaint=true;
+    }
+  }
+  if (needsPaint) paintRows();
+},{root});
 const selectedItem = () => catalog.get($('watch-choice').value) ?? items.find(item=>marketId(item)===$('watch-choice').value);
 
 for (const option of ranges) $('watch-range').append(new Option(option.label,String(option.hours)));
@@ -77,12 +102,15 @@ $('watch-range').onchange=async()=>{
   $('watch-range').disabled=true;
   try {
     await host.request('market.preferences',{rangeHours:next.hours});
-    range=next; history.clear(); paintRows(); report(); void loadHistory();
+    range=next; historyRevision++; history.clear();
+    for (const row of rowMap.values()) row.trend=null;
+    paintRows(); report(); void loadHistory();
   } catch (error) { report(error); }
   finally { $('watch-range').disabled=false; paintControls(); }
 };
 
 function buildRows() {
+  rowVisibility.disconnect();
   root.classList.toggle('watch-grid',layout==='grid'); root.replaceChildren(); rowMap.clear();
   for (const item of items) {
     const id=marketId(item);
@@ -98,29 +126,34 @@ function buildRows() {
     chart.onclick=()=>void host.request('view.openDetails',{page:`market-chart:${id}`}).catch(report);
     rowMap.set(id,{row,name:by('b'),market:by('.watch-market'),daily:by('.daily-change strong'),last:by('.last-price'),range:by('.range-change strong'),rangeLabel:by('.range-change span'),canvas:by('canvas'),trendStatus:by('.trend-status'),chart});
     root.append(row);
+    rowVisibility.observe(row);
   }
   if (!items.length) root.append(element('p','从「添加」选择币安现货或 USDT 永续。','watch-empty'));
   $('watch-count').textContent=`${items.length} / 20 个自选`;
   paintRows();
 }
 
-function drawTrend(canvas,bars,latest,active) {
+function drawTrend(canvas,{start,end,segments},active) {
   const context=canvasContext(canvas);
-  if (!context || !bars.length) return;
+  if (!context || !segments.length) return;
   const {ctx,width,height}=context;
-  const first=bars[0];
-  const values=[Number(first.open),...bars.map(bar=>Number(bar.close))];
-  if (latest) values[values.length-1]=Number(latest);
+  const values=segments.flatMap(points=>points.map(point=>point.price));
   const rawLow=Math.min(...values),rawHigh=Math.max(...values);
   const span=rawHigh-rawLow || rawHigh*.004;
   const near=active.map(({rule})=>Number(rule.threshold)).filter(p=>p>=rawLow-span*.5&&p<=rawHigh+span*.5);
   const low=Math.min(rawLow,...near)-span*.12,high=Math.max(rawHigh,...near)+span*.12;
-  const x=i=>2+(width-4)*i/(values.length-1);
+  const x=time=>2+(width-4)*(time-start)/(end-start);
   const y=p=>height-4-(height-8)*(p-low)/(high-low);
-  const color=values.at(-1)>=values[0]?'#74dabb':'#fa9a92';
-  ctx.strokeStyle=color; ctx.lineWidth=1.4; ctx.beginPath();
-  values.forEach((value,i)=>i?ctx.lineTo(x(i),y(value)):ctx.moveTo(x(i),y(value))); ctx.stroke();
-  ctx.lineTo(width-2,height); ctx.lineTo(2,height); ctx.closePath(); ctx.fillStyle=`${color}18`; ctx.fill();
+  for (const points of segments) {
+    const color=points.at(-1).price>=points[0].price?'#74dabb':'#fa9a92';
+    ctx.strokeStyle=color; ctx.lineWidth=1.4; ctx.beginPath();
+    for (const [index,{time,price}] of points.entries()) {
+      if (index===0) ctx.moveTo(x(time),y(price)); else ctx.lineTo(x(time),y(price));
+    }
+    ctx.stroke();
+    ctx.lineTo(x(points.at(-1).time),height); ctx.lineTo(x(points[0].time),height);
+    ctx.closePath(); ctx.fillStyle=`${color}18`; ctx.fill();
+  }
   let above=0, below=0;
   for (const {rule} of active) {
     const value=Number(rule.threshold);
@@ -133,108 +166,168 @@ function drawTrend(canvas,bars,latest,active) {
   if (below) ctx.fillText(`↓${below}`,width-2,height-1);
 }
 
-function paintRows() {
+function paintRows(force=false) {
+  if (document.hidden) return;
+  const elapsed=performance.now()-quoteSnapshotAt;
   for (const item of items) {
     const id=marketId(item), row=rowMap.get(id), instrument=catalog.get(id) ?? item;
-    if (!row) continue;
+    if (!row?.visible) continue;
+    const quote=quotes.get(`${id}:last`), ticker=marketTickers[id];
+    const live=usableMarketQuote(quote,elapsed);
+    const last=quote?.quality==='fresh'&&!live?{...quote,quality:'stale'}:quote;
+    const direction=live?(minuteQuotes.get(`${id}:last`)?.direction ?? null):null;
+    const active=rules.filter(({rule,state})=>rule.enabled&&!state.completed&&marketId(rule.key)===id);
+    const series=history.get(id);
+    const now=marketStatus[item.market]?.sourceNow ?? Date.now(), step=range.minutes*60_000;
+    const linesKey=JSON.stringify(active.map(({rule})=>[rule.key.priceKind,rule.direction,rule.threshold]));
+    const trend=trendWindow(series?.rows??emptyHistory,now,range.hours,step,live,row.trend);
+    const repaint=force||row.trend!==trend||row.linesKey!==linesKey;
+    const rowKey=JSON.stringify([linesKey,range.short,item.alias,pair(instrument),instrument.status,
+      last?.price,last?.quality,last?.sourceUtcMs,direction,ticker?.changePercent,ticker?.fresh,ticker?.time,series?.error]);
+    if (!repaint&&row.paintKey===rowKey) continue;
     row.name.textContent=item.alias || pair(instrument);
     row.name.title=pair(instrument);
     row.market.textContent=`${item.alias ? `${pair(instrument)} · ` : ''}${marketName(instrument)}`;
-    if (instrument.status && instrument.status!=='TRADING') row.market.title=`币安状态 ${instrument.status}`;
-    const last=quotes.get(`${id}:last`), ticker=marketTickers[id];
-    formatQuote(row.last,last,minuteQuotes.get(`${id}:last`)?.direction ?? null);
+    row.market.title=instrument.status&&instrument.status!=='TRADING'?`币安状态 ${instrument.status}`:'';
+    formatQuote(row.last,last,direction);
     const daily=typeof ticker?.changePercent==='string'?Number(ticker.changePercent):NaN;
     row.daily.textContent=percentage(daily); row.daily.className=ticker?.fresh?tone(daily):'stale';
     row.daily.title=ticker?`${ticker.fresh?'':'上次统计 · '}滚动24小时 · ${timeText(ticker.time)}`:'等待24小时统计';
-    const active=rules.filter(({rule,state})=>rule.enabled&&!state.completed&&marketId(rule.key)===id);
-    const series=history.get(id);
-    const from=(marketStatus[item.market]?.sourceNow ?? series?.at ?? Date.now())-range.hours*3600000;
-    const bars=series?.rows.filter(bar=>bar.closeTime>=from) ?? [];
-    const end=last?.quality==='fresh'?last.price:null;
-    const change=bars.length ? (Number(end ?? bars.at(-1).close)/Number(bars[0].open)-1)*100 : NaN;
+    const hasHistory=trend.segments.length>0;
     row.rangeLabel.textContent=range.short;
-    row.range.textContent=percentage(change); row.range.className=series?.error?'stale':tone(change);
-    row.range.title='按对应区间起始 K 线开盘价计算';
-    row.trendStatus.hidden=bars.length>0;
+    const updating=trend.updating&&!series?.error;
+    row.range.textContent=trend.complete||!series?percentage(trend.change):updating?'更新中':'历史不足';
+    row.range.className=series?.error||!trend.complete?'stale':tone(trend.change);
+    row.range.title=trend.complete?'按覆盖区间起点的 K 线开盘价计算':updating?'等待当前周期首根 K 线':'等待所选区间的连续 K 线';
+    row.trendStatus.hidden=hasHistory;
     row.trendStatus.textContent=series?.error?'走势暂不可用':'加载走势';
-    row.chart.title=['打开 K 线与警报',series?.error?(bars.length?'上次走势 · 更新失败':'走势暂不可用'):'',...active.map(({rule})=>`${rule.key.priceKind==='mark'?'标记':'成交'} ${rule.direction==='up'?'≥':'≤'} ${rule.threshold}`)].filter(Boolean).join(' · ');
+    row.chart.title=['打开 K 线与警报',series?.error?(hasHistory?'上次走势 · 更新失败':'走势暂不可用'):'',...active.map(({rule})=>`${rule.key.priceKind==='mark'?'标记':'成交'} ${rule.direction==='up'?'≥':'≤'} ${rule.threshold}`)].filter(Boolean).join(' · ');
     row.chart.setAttribute('aria-label',`打开 ${pair(instrument)} ${marketName(instrument)}的 K 线与警报${active.length?`，${active.length} 条警报监控中`:''}`);
-    drawTrend(row.canvas,bars,end,active);
+    if (repaint) drawTrend(row.canvas,trend,active);
+    row.paintKey=rowKey; row.trend=trend; row.linesKey=linesKey;
   }
 }
 
 async function loadHistory() {
-  if (document.hidden||historyPending.size) return;
-  const selected=range, intervalMs=selected.minutes*60_000;
+  if (document.hidden||historyLoading) return;
+  const revision=historyRevision, selected=range, intervalMs=selected.minutes*60_000;
   const limit=Math.ceil(selected.hours*60/selected.minutes)+2;
   const viewport=root.getBoundingClientRect();
   if (!viewport.height) return;
-  for (const item of items) {
-    if (selected!==range||document.hidden) break;
-    const id=marketId(item), rect=rowMap.get(id)?.row.getBoundingClientRect();
-    const old=history.get(id), now=Date.now();
-    if (!rect||rect.bottom<=viewport.top||rect.top>=viewport.bottom||now<(old?.nextAt??0)) continue;
-    const tail=old?.rows.at(-1)?.time;
-    const left=tail&&Math.ceil((now-tail)/intervalMs)+2;
-    const args={key:quoteKey(item),interval:selected.period,limit};
-    historyPending.add(id);
-    try {
-      let result;
-      if (historyOptions) {
-        try {
-          const patch=old?.rows.length>=limit&&left>0&&left<limit?{startTime:tail,limit:left}:{};
-          result=await host.request('market.candles',{...args,...patch,background:true});
-        } catch(error) {
-          if (!/unknown field|未知参数/i.test(error.message)) throw error;
-          historyOptions=false;
+  historyLoading=true;
+  try {
+    for (const item of items) {
+      if (revision!==historyRevision||document.hidden) break;
+      const id=marketId(item), rect=rowMap.get(id)?.row.getBoundingClientRect();
+      const old=history.get(id), now=Date.now();
+      if (!rect||rect.bottom<=viewport.top||rect.top>=viewport.bottom||now<(old?.nextAt??0)) continue;
+      const tail=old?.rows.at(-1)?.time;
+      const left=tail&&Math.ceil((now-tail)/intervalMs)+2;
+      const args={key:quoteKey(item),interval:selected.period,limit};
+      try {
+        let result;
+        if (historyOptions) {
+          try {
+            const contiguous=old?.rows.every((row,index,rows)=>index===0||row.time-rows[index-1].time===intervalMs);
+            const patch=contiguous&&old.rows.length>=limit&&left>0&&left<limit?{startTime:tail,limit:left}:{};
+            result=await host.request('market.candles',{...args,...patch,background:true});
+          } catch(error) {
+            if (!/unknown field|未知参数/i.test(error.message)) throw error;
+            historyOptions=false;
+          }
         }
+        if (revision!==historyRevision) break;
+        result??=await host.request('market.candles',args);
+        if (revision!==historyRevision) break;
+        const byTime=new Map((old?.rows??[]).map(row=>[row.time,row]));
+        for (const row of result.rows) byTime.set(row.time,row);
+        history.set(id,{rows:[...byTime.values()].sort((a,b)=>a.time-b.time).slice(-limit),at:now,
+          nextAt:result.stale?now+60_000:(Math.floor(now/intervalMs)+1)*intervalMs+5000,error:!!result.stale});
+      } catch {
+        if (revision===historyRevision) history.set(id,{rows:old?.rows??[],at:old?.at??now,nextAt:now+60_000,error:true});
+      } finally {
+        if (revision===historyRevision) paintRows();
       }
-      result??=await host.request('market.candles',args);
-      if (selected!==range) continue;
-      const byTime=new Map((old?.rows??[]).map(row=>[row.time,row]));
-      for (const row of result.rows) byTime.set(row.time,row);
-      history.set(id,{rows:[...byTime.values()].sort((a,b)=>a.time-b.time).slice(-limit),at:now,
-        nextAt:now+(result.stale?60_000:intervalMs),error:!!result.stale});
-    } catch {
-      if (selected===range) history.set(id,{rows:old?.rows??[],at:old?.at??now,nextAt:now+60_000,error:true});
-    } finally {
-      historyPending.delete(id);
-      if (selected===range) paintRows();
     }
+  } finally {
+    historyLoading=false;
+    // 旧请求结束后直接处理最后一次选择，避免多个周期同时占用后台额度。
+    if (revision!==historyRevision) void loadHistory();
   }
 }
 
 function paintStatus() {
   const status=$('market-status');
-  status.textContent=[['spot','现货'],['usd_m','永续']].filter(([market])=>items.some(item=>item.market===market)).map(([market,label])=>`${label} ${statusText[marketStatus[market]?.status] ?? '等待'}`).join(' · ') || '未订阅';
-  status.title=[marketStatus.spot?.error,marketStatus.usd_m?.error].filter(Boolean).join('\n');
+  const label=[['spot','现货'],['usd_m','永续']].filter(([market])=>items.some(item=>item.market===market)).map(([market,label])=>`${label} ${statusText[marketStatus[market]?.status] ?? '等待'}`).join(' · ') || '未订阅';
+  const title=[marketStatus.spot?.error,marketStatus.usd_m?.error].filter(Boolean).join('\n');
+  if (status.textContent!==label) status.textContent=label;
+  if (status.title!==title) status.title=title;
 }
 
-async function subscribe() {
-  const run=++quoteRun;
-  if (unsubscribe) { const stop=unsubscribe; unsubscribe=undefined; await stop(); }
-  if (!items.length || run!==quoteRun) { paintStatus(); return; }
-  const stop=await host.subscribe(items.map(item=>quoteKey(item)),snapshot=>{
-    if (run!==quoteRun) return;
-    if (snapshot.error && !snapshot.marketStatus) {
-      minuteQuotes.clear();
-      quotes=new Map([...quotes].map(([id,quote])=>[id,{...quote,quality:'unavailable'}]));
-      paintRows(); report(snapshot.error); return;
-    }
-    quotes=new Map(snapshot.quotes.map(quote=>[quoteId(quote.key),quote]));
-    minuteQuotes=new Map([...quotes].map(([id,quote])=>[id,observeMinute(minuteQuotes.get(id),quote)]));
-    marketTickers=snapshot.marketTickers; marketStatus=snapshot.marketStatus;
-    paintStatus(); paintRows();
-  });
-  if (run===quoteRun) unsubscribe=stop; else await stop();
+function scheduleQuoteExpiry() {
+  clearTimeout(quoteExpiryTimer);
+  if (document.hidden) return;
+  const elapsed=performance.now()-quoteSnapshotAt;
+  let wait=Infinity;
+  for (const quote of quotes.values()) {
+    if (usableMarketQuote(quote,elapsed)) wait=Math.min(wait,QUOTE_FRESH_MS-quote.ageMs-elapsed);
+  }
+  if (!Number.isFinite(wait)) return;
+  quoteExpiryTimer=setTimeout(()=>{
+    paintRows();
+    scheduleQuoteExpiry();
+  },Math.floor(wait)+1);
 }
 
-async function refreshInfo() {
-  const [directory,loadedRules]=await Promise.all([host.request('market.instruments'),host.request('alerts.list')]);
-  catalog=new Map(directory.map(item=>[marketId(item),item]));
-  rules=loadedRules;
-  if ($('watch-editor').open) renderChoices();
-  paintRows();
+function applyQuoteSnapshot(snapshot) {
+  if (snapshot.error && !snapshot.marketStatus) {
+    minuteQuotes.clear();
+    quotes=new Map([...quotes].map(([id,quote])=>[id,{...quote,quality:'unavailable'}]));
+    scheduleQuoteExpiry();
+    paintRows(); report(snapshot.error,'quotes'); return;
+  }
+  clearQuoteError();
+  const previous=quotes, received=performance.now(), elapsed=received-quoteSnapshotAt;
+  quoteSnapshotAt=received;
+  quotes=new Map(snapshot.quotes.map(quote=>[quoteId(quote.key),quote]));
+  minuteQuotes=new Map([...quotes].map(([id,quote])=>{
+    const baseline=usableMarketQuote(previous.get(id),elapsed)?minuteQuotes.get(id):null;
+    return [id,usableMarketQuote(quote,0)?observeMinute(baseline,quote):null];
+  }));
+  marketTickers=snapshot.marketTickers; marketStatus=snapshot.marketStatus;
+  paintStatus(); paintRows();
+  scheduleQuoteExpiry();
+}
+
+const quoteSubscription=createPanelSubscription(
+  (keys,receive)=>host.subscribe(keys,receive),
+  applyQuoteSnapshot,
+  error=>report(error,'quotes'),
+  query.get('marketSubscriptionRetry')==='1',
+);
+
+function subscribe() {
+  if (!items.length) { clearQuoteError(); paintStatus(); }
+  return quoteSubscription.replace(items.map(item=>quoteKey(item)));
+}
+
+function refreshDirectory() {
+  directoryRequest??=host.request('market.instruments',{knownVersion:catalogVersion}).then(result=>{
+    const directory=Array.isArray(result)?result:result.items;
+    if (!directory) return;
+    catalogVersion=Array.isArray(result)?null:result.version;
+    catalog=new Map(directory.map(item=>[marketId(item),item]));
+    if ($('watch-editor').open) renderChoices();
+  }).finally(()=>{ directoryRequest=null; });
+  return directoryRequest;
+}
+
+function refreshInfo() {
+  infoRequest??=Promise.all([refreshDirectory(),host.request('alerts.list')]).then(([,loadedRules])=>{
+    rules=loadedRules;
+    paintRows();
+  }).finally(()=>{ infoRequest=null; });
+  return infoRequest;
 }
 
 function renderChoices() {
@@ -263,6 +356,7 @@ function openEditor(id=null) {
   for (const control of ['move-up','move-down','watch-remove']) $(control).hidden=!id;
   updateEditorActions();
   renderChoices(); $('watch-editor').showModal(); $('watch-search').focus();
+  void refreshDirectory().catch(report);
 }
 
 async function saveItems(next,animate=false) {
@@ -335,7 +429,7 @@ root.ondrop=event=>{
   clearDragging(); move(from,to,afterRow(event,row));
 };
 root.ondragend=clearDragging;
-new ResizeObserver(()=>{setSizeLabel();paintRows();}).observe(document.documentElement);
+new ResizeObserver(()=>{setSizeLabel();paintRows(true);}).observe(document.documentElement);
 
 paintControls(); buildRows(); setSizeLabel(); await host.ready();
 if (host.preview) $('market-status').textContent='隔离试加载';
@@ -349,13 +443,21 @@ else {
     await refreshInfo(); void loadHistory();
   } catch(error) { report(error); }
   setInterval(()=>{
-    if (refreshing) return; refreshing=true;
-    void refreshInfo().catch(report).finally(()=>{refreshing=false;});
+    if (document.hidden) return;
+    void quoteSubscription.refresh();
+    void refreshInfo().catch(report);
   },5000);
   setInterval(()=>void loadHistory(),15_000);
   root.addEventListener('scroll',()=>{
     clearTimeout(scrollHistoryTimer);
     scrollHistoryTimer=setTimeout(()=>void loadHistory(),120);
   },{passive:true});
-  document.addEventListener('visibilitychange',()=>{ if (!document.hidden) void loadHistory(); });
+  document.addEventListener('visibilitychange',()=>{
+    scheduleQuoteExpiry();
+    if (document.hidden) return;
+    void quoteSubscription.refresh();
+    void refreshInfo().catch(report);
+    paintRows(true);
+    void loadHistory();
+  });
 }
