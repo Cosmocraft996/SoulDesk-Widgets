@@ -6,6 +6,21 @@
   "screenshots": [],
   "versions": [
     {
+      "version": "0.3.29",
+      "capabilities": [
+        "storage.instance",
+        "market.read",
+        "market.chart",
+        "alerts.manage"
+      ],
+      "sizeBytes": 150237,
+      "sha256": "5a75f85ac6a8c4f5136ffb61b0486cf7b7d727b2aab0dfa6ad345956b0d2c5a4",
+      "minHostVersion": "0.5.18",
+      "releaseNotes": "- 悬停时逐帧更新十字线和蜡烛读数，行情和视图变化时全量绘制 K 线。",
+      "status": "published",
+      "downloadUrl": "https://github.com/Cosmocraft996/SoulDesk-Widgets/releases/download/widget-market-v0.3.29/local.souldesk.market-0.3.29.zip"
+    },
+    {
       "version": "0.3.17",
       "capabilities": [
         "storage.instance",
