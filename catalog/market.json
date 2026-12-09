@@ -6,6 +6,21 @@
   "screenshots": [],
   "versions": [
     {
+      "version": "0.3.30",
+      "capabilities": [
+        "storage.instance",
+        "market.read",
+        "market.chart",
+        "alerts.manage"
+      ],
+      "sizeBytes": 151411,
+      "sha256": "6e5e2d189dde611eae8c0e224193dc9c3dc1812f0df1d4184a223461bd0875fd",
+      "minHostVersion": "0.5.18",
+      "releaseNotes": "- 自选面板、K 线、警报管理和触发历史统一使用浮格蓝深色配色，保留涨跌、警报价位和各项指标原有的颜色区分。",
+      "status": "published",
+      "downloadUrl": "https://github.com/Cosmocraft996/SoulDesk-Widgets/releases/download/widget-market-v0.3.30/local.souldesk.market-0.3.30.zip"
+    },
+    {
       "version": "0.3.29",
       "capabilities": [
         "storage.instance",
