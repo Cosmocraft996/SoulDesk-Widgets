@@ -46,6 +46,10 @@ const duration={ '1m':60000,'5m':300000,'15m':900000,'30m':1800000,'1h':3600000,
 const defaultVisible=64, rightPadding=3, pageSize=499;
 const indicators={ma:true,boll:true,oi:isPerp};
 const canvas=$('chart-canvas');
+const chartStyle=getComputedStyle(canvas);
+const gridColor=chartStyle.getPropertyValue('--line').trim();
+const axisColor=chartStyle.getPropertyValue('--control-border').trim();
+const axisText=chartStyle.getPropertyValue('--muted').trim();
 const crosshair=$('chart-crosshair'), verticalCrosshair=crosshair.firstElementChild, horizontalCrosshair=crosshair.lastElementChild;
 const chartPeriod=$('chart-period');
 const chartTemplate=$('chart-template');
@@ -505,24 +509,24 @@ function draw() {
   ctx.font='11px Consolas, monospace'; ctx.textBaseline='middle';
   for (let i=0;i<5;i++) {
     const p=high-(high-low)*i/4, lineY=y(p);
-    drawLine(ctx,plot.left,lineY,plot.right,lineY,'#304044');
-    ctx.fillStyle='#b1bfba'; ctx.fillText(formatPrice(chartPrice(p)),plot.right+7,lineY,87);
+    drawLine(ctx,plot.left,lineY,plot.right,lineY,gridColor);
+    ctx.fillStyle=axisText; ctx.fillText(formatPrice(chartPrice(p)),plot.right+7,lineY,87);
   }
   const tickCount=width<450?3:5;
   for (let i=0;i<tickCount;i++) {
     const slot=(minTime-latestTime)/tf+visible*i/(tickCount-1)+.5;
     const time=latestTime+Math.round(slot)*tf;
     const lineX=x(time);
-    drawLine(ctx,lineX,plot.top,lineX,plot.axis,'#2b383a');
-    ctx.fillStyle='#b1bfba'; ctx.fillText((period==='1d'?date:period==='1h'||period==='4h'||maxTime-minTime>=duration['1d']?calendar:clock).format(time),lineX-2,height-10,90);
+    drawLine(ctx,lineX,plot.top,lineX,plot.axis,gridColor);
+    ctx.fillStyle=axisText; ctx.fillText((period==='1d'?date:period==='1h'||period==='4h'||maxTime-minTime>=duration['1d']?calendar:clock).format(time),lineX-2,height-10,90);
   }
-  drawLine(ctx,plot.right,plot.top,plot.right,plot.axis,'#48575a');
-  drawLine(ctx,plot.left,plot.axis,plot.right,plot.axis,'#48575a');
+  drawLine(ctx,plot.right,plot.top,plot.right,plot.axis,axisColor);
+  drawLine(ctx,plot.left,plot.axis,plot.right,plot.axis,axisColor);
   const volumeBottom=plot.bottom+volumeHeight+5;
   const maxVolume=Math.max(1,...rows.map(row=>Number(row.volume)));
   if (showVolume) {
-    drawLine(ctx,plot.left,plot.bottom+6,plot.right,plot.bottom+6,'#3c4c4e');
-    ctx.fillStyle='#b1bfba';ctx.fillText('成交量',plot.right+7,plot.bottom+19);
+    drawLine(ctx,plot.left,plot.bottom+6,plot.right,plot.bottom+6,gridColor);
+    ctx.fillStyle=axisText;ctx.fillText('成交量',plot.right+7,plot.bottom+19);
   }
   function drawSeries(values,color) {
     let started=false;
@@ -583,7 +587,7 @@ function draw() {
 
   if (showOi) {
     const top=plot.bottom+volumeHeight+11;
-    drawLine(ctx,plot.left,top,plot.right,top,'#465960');
+    drawLine(ctx,plot.left,top,plot.right,top,gridColor);
     const points=interest.slice(firstAt(interest,minTime),firstAt(interest,maxTime+1));
     ctx.fillStyle='#c3b9ff';
     const p=points.at(-1);
