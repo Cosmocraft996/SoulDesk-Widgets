@@ -6,6 +6,21 @@
   "screenshots": [],
   "versions": [
     {
+      "version": "0.3.38",
+      "capabilities": [
+        "storage.instance",
+        "market.read",
+        "market.chart",
+        "alerts.manage"
+      ],
+      "sizeBytes": 150522,
+      "sha256": "35f8878bde0782ca6e86856e0d5d67c8975a4ca0299611b9b05ada9815e4aa9e",
+      "minHostVersion": "0.5.20",
+      "releaseNotes": "- 请先将 SoulDesk 升级到 0.5.20 或更高版本。桌面和侧栏重新打开时，宿主优先显示已有报价和走势，断线后自动补齐缺失的 K 线。\n- K 线详情从配套宿主一次读取首屏周期、指标配置、报价和已有 K 线，后续请求从同一数据版本接续。",
+      "status": "published",
+      "downloadUrl": "https://github.com/Cosmocraft996/SoulDesk-Widgets/releases/download/widget-market-v0.3.38/local.souldesk.market-0.3.38.zip"
+    },
+    {
       "version": "0.3.30",
       "capabilities": [
         "storage.instance",
