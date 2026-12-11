@@ -3,6 +3,8 @@ import {QUOTE_FRESH_MS,usableMarketQuote} from './chart-subscription.js';
 import {observeMinute} from './price.js';
 import {createPanelSubscription} from './panel-subscription.js';
 import {trendWindow} from './panel-trend.js';
+import {updateCandleWindow} from './chart-candles.js';
+import {createCandleUpdates} from './candle-updates.js';
 import {$,marketId,marketName,pair,quoteKey,quoteId,percentage,tone,timeText,element,canvasContext,drawLine,formatQuote} from './market-ui.js';
 
 const ranges = [
@@ -39,12 +41,13 @@ const clearQuoteError=()=>{ if (panelMessageSource==='quotes') report(); };
 let items=[], catalog=new Map(), rules=[], quotes=new Map(), marketTickers={}, marketStatus={};
 let minuteQuotes=new Map();
 let quoteSnapshotAt=0, quoteExpiryTimer;
+let firstFrameSent=false;
 let layout='list', range=ranges[1], editing=null, dragging=null, saving=false;
-let catalogVersion=null, directoryRequest=null, infoRequest=null;
+let catalogVersion=null, catalogKeys='', infoRequest=null;
+let searchResults=new Map(), searchState='waiting', searchSequence=0, searchTimer;
 const history=new Map();
 const emptyHistory=[];
-let historyLoading=false, historyRevision=0;
-let scrollHistoryTimer, historyOptions=true;
+let scrollHistoryTimer;
 const rowMap=new Map();
 const root=$('watch-rows');
 const rowVisibility=new IntersectionObserver(entries=>{
@@ -60,7 +63,7 @@ const rowVisibility=new IntersectionObserver(entries=>{
   }
   if (needsPaint) paintRows();
 },{root});
-const selectedItem = () => catalog.get($('watch-choice').value) ?? items.find(item=>marketId(item)===$('watch-choice').value);
+const selectedItem = () => searchResults.get($('watch-choice').value) ?? items.find(item=>marketId(item)===$('watch-choice').value);
 
 for (const option of ranges) $('watch-range').append(new Option(option.label,String(option.hours)));
 $('watch-size').hidden=isDetail;
@@ -102,7 +105,7 @@ $('watch-range').onchange=async()=>{
   $('watch-range').disabled=true;
   try {
     await host.request('market.preferences',{rangeHours:next.hours});
-    range=next; historyRevision++; history.clear();
+    range=next; history.clear();
     for (const row of rowMap.values()) row.trend=null;
     paintRows(); report(); void loadHistory();
   } catch (error) { report(error); }
@@ -206,53 +209,52 @@ function paintRows(force=false) {
     if (repaint) drawTrend(row.canvas,trend,active);
     row.paintKey=rowKey; row.trend=trend; row.linesKey=linesKey;
   }
+  if (!firstFrameSent && [...rowMap.values()].some(row=>row.visible&&row.trend?.segments.some(segment=>segment.length>=2))) {
+    firstFrameSent=true;
+    requestAnimationFrame(()=>requestAnimationFrame(()=>{
+      void host.request('market.surfacePainted').catch(()=>{});
+    }));
+  }
 }
 
-async function loadHistory() {
-  if (document.hidden||historyLoading) return;
-  const revision=historyRevision, selected=range, intervalMs=selected.minutes*60_000;
+function historyRequests() {
+  if (document.hidden) return [];
+  const selected=range;
   const limit=Math.ceil(selected.hours*60/selected.minutes)+2;
   const viewport=root.getBoundingClientRect();
-  if (!viewport.height) return;
-  historyLoading=true;
-  try {
-    for (const item of items) {
-      if (revision!==historyRevision||document.hidden) break;
-      const id=marketId(item), rect=rowMap.get(id)?.row.getBoundingClientRect();
-      const old=history.get(id), now=Date.now();
-      if (!rect||rect.bottom<=viewport.top||rect.top>=viewport.bottom||now<(old?.nextAt??0)) continue;
-      const tail=old?.rows.at(-1)?.time;
-      const left=tail&&Math.ceil((now-tail)/intervalMs)+2;
-      const args={key:quoteKey(item),interval:selected.period,limit};
-      try {
-        let result;
-        if (historyOptions) {
-          try {
-            const contiguous=old?.rows.every((row,index,rows)=>index===0||row.time-rows[index-1].time===intervalMs);
-            const patch=contiguous&&old.rows.length>=limit&&left>0&&left<limit?{startTime:tail,limit:left}:{};
-            result=await host.request('market.candles',{...args,...patch,background:true});
-          } catch(error) {
-            if (!/unknown field|未知参数/i.test(error.message)) throw error;
-            historyOptions=false;
-          }
-        }
-        if (revision!==historyRevision) break;
-        result??=await host.request('market.candles',args);
-        if (revision!==historyRevision) break;
-        const byTime=new Map((old?.rows??[]).map(row=>[row.time,row]));
-        for (const row of result.rows) byTime.set(row.time,row);
-        history.set(id,{rows:[...byTime.values()].sort((a,b)=>a.time-b.time).slice(-limit),at:now,
-          nextAt:result.stale?now+60_000:(Math.floor(now/intervalMs)+1)*intervalMs+5000,error:!!result.stale});
-      } catch {
-        if (revision===historyRevision) history.set(id,{rows:old?.rows??[],at:old?.at??now,nextAt:now+60_000,error:true});
-      } finally {
-        if (revision===historyRevision) paintRows();
-      }
+  if (!viewport.height) return [];
+  const requests=[];
+  for (const item of items) {
+    const id=marketId(item), rect=rowMap.get(id)?.row.getBoundingClientRect();
+    if (!rect||rect.bottom<=viewport.top||rect.top>=viewport.bottom) continue;
+    requests.push({key:quoteKey(item),interval:selected.period,limit,knownRevision:history.get(id)?.revision,tailUpdates:true});
+  }
+  return requests;
+}
+
+const historyUpdates=createCandleUpdates(host,{
+  read:historyRequests,
+  apply(series) { applyHistory(series); paintRows(); },
+  fail(_error,views) {
+    for (const {key} of views) {
+      const id=marketId(key);
+      history.set(id,{...history.get(id),rows:history.get(id)?.rows??emptyHistory,error:true});
     }
-  } finally {
-    historyLoading=false;
-    // 旧请求结束后直接处理最后一次选择，避免多个周期同时占用后台额度。
-    if (revision!==historyRevision) void loadHistory();
+    paintRows();
+  },
+});
+const loadHistory=()=>historyUpdates.restart();
+function queueHistory() {
+  clearTimeout(scrollHistoryTimer);
+  scrollHistoryTimer=setTimeout(loadHistory,120);
+}
+
+function applyHistory(series) {
+  for (const {key,rows,revision,warning,windowStart} of series) {
+    const id=marketId(key);
+    const previous=history.get(id), error=!!warning;
+    if (!rows&&previous?.revision===revision&&previous.error===error) continue;
+    history.set(id,{rows:updateCandleWindow(previous?.rows??emptyHistory,rows,windowStart),revision,error});
   }
 }
 
@@ -311,40 +313,64 @@ function subscribe() {
   return quoteSubscription.replace(items.map(item=>quoteKey(item)));
 }
 
-function refreshDirectory() {
-  directoryRequest??=host.request('market.instruments',{knownVersion:catalogVersion}).then(result=>{
-    const directory=Array.isArray(result)?result:result.items;
-    if (!directory) return;
-    catalogVersion=Array.isArray(result)?null:result.version;
-    catalog=new Map(directory.map(item=>[marketId(item),item]));
-    if ($('watch-editor').open) renderChoices();
-  }).finally(()=>{ directoryRequest=null; });
-  return directoryRequest;
+function applyDirectory(directory, keys) {
+  if (!directory) return;
+  catalogVersion=directory.version;
+  catalogKeys=keys;
+  if (directory.items) catalog=new Map(directory.items.map(item=>[marketId(item),item]));
 }
 
 function refreshInfo() {
-  infoRequest??=Promise.all([refreshDirectory(),host.request('alerts.list')]).then(([,loadedRules])=>{
+  const keys=items.map(marketId).join('|');
+  infoRequest??=Promise.all([
+    items.length ? host.request('market.instruments',{
+      keys:items.map(item=>quoteKey(item)), knownVersion:keys===catalogKeys?catalogVersion:null,
+    }) : null,
+    host.request('alerts.list'),
+  ]).then(([directory,loadedRules])=>{
+    if (keys===items.map(marketId).join('|')) applyDirectory(directory,keys);
     rules=loadedRules;
     paintRows();
   }).finally(()=>{ infoRequest=null; });
   return infoRequest;
 }
 
-function renderChoices() {
-  const selected=$('watch-choice').value || editing;
-  const query=$('watch-search').value.trim().toUpperCase().replace(/\//g,'');
-  const filter=$('watch-market').value;
-  const blocked=new Set(items.map(marketId).filter(id=>id!==editing));
-  const filtered=[...catalog.values()].filter(item=>item.status==='TRADING'&&(!filter||item.market===filter)&&(!query||item.symbol.includes(query))&&!blocked.has(marketId(item)));
-  filtered.sort((a,b)=>Number(b.symbol===query)-Number(a.symbol===query)||Number(b.quoteAsset==='USDT')-Number(a.quoteAsset==='USDT')||a.symbol.localeCompare(b.symbol));
+function renderChoices(selected=$('watch-choice').value || editing) {
+  const visible=[...searchResults.values()];
   const existing=items.find(item=>marketId(item)===editing);
-  if (existing && !filtered.some(item=>marketId(item)===editing)) filtered.unshift(catalog.get(editing) ?? existing);
-  const visible=filtered.slice(0,100), preferred=filtered.find(item=>marketId(item)===selected);
-  if (preferred && !visible.includes(preferred)) visible.unshift(preferred);
+  if (existing && !searchResults.has(editing)) visible.unshift(catalog.get(editing) ?? existing);
+  const preferred=visible.find(item=>marketId(item)===selected);
   $('watch-choice').replaceChildren(...visible.map(item=>new Option(`${pair(item)} · ${marketName(item)}`,marketId(item))));
   if (preferred) $('watch-choice').value=marketId(preferred);
   $('watch-save').disabled=saving || !$('watch-choice').value || (editing?!existing:items.length>=20);
-  $('watch-hint').textContent=editing?'替换或移出自选后，已设置的警报继续运行。':!catalog.size?'等待币安目录。连接恢复后可搜索交易对。':'同名现货和永续可同时添加。';
+  $('watch-hint').textContent=searchState==='loading'?'正在搜索交易对…':searchState==='waiting'?(searchResults.size?'币安目录仍在加载，已显示可用结果。':'等待币安目录。'):
+    editing?'替换或移出自选后，已设置的警报继续运行。':visible.length?'同名现货和永续可同时添加。':'没有匹配的交易对。';
+}
+
+function searchChoices(delay=120) {
+  const selected=$('watch-choice').value || editing;
+  const sequence=++searchSequence;
+  clearTimeout(searchTimer);
+  searchResults.clear();
+  searchState='loading';
+  message('watch-error');
+  renderChoices();
+  searchTimer=setTimeout(async()=>{
+    try {
+      const {ready,items:found}=await host.request('market.searchInstruments',{
+        query:$('watch-search').value, market:$('watch-market').value||null,
+        exclude:items.filter(item=>marketId(item)!==editing).map(item=>quoteKey(item)),
+      });
+      if (sequence!==searchSequence || !$('watch-editor').open) return;
+      searchResults=new Map(found.map(item=>[marketId(item),item]));
+      searchState=ready?'ready':'waiting';
+      renderChoices(selected);
+    } catch(error) {
+      if (sequence!==searchSequence || !$('watch-editor').open) return;
+      searchState='waiting';
+      renderChoices(); message('watch-error',error?.message??String(error));
+    }
+  },delay);
 }
 
 function openEditor(id=null) {
@@ -355,8 +381,8 @@ function openEditor(id=null) {
   $('watch-alias').value=items[index]?.alias ?? '';
   for (const control of ['move-up','move-down','watch-remove']) $(control).hidden=!id;
   updateEditorActions();
-  renderChoices(); $('watch-editor').showModal(); $('watch-search').focus();
-  void refreshDirectory().catch(report);
+  $('watch-editor').showModal(); $('watch-search').focus();
+  searchChoices(0);
 }
 
 async function saveItems(next,animate=false) {
@@ -373,13 +399,14 @@ async function saveItems(next,animate=false) {
     }
     if (oldIds.size!==items.length||items.some(item=>!oldIds.has(marketId(item)))) {
       void subscribe().catch(report); void loadHistory();
+      void refreshInfo().catch(report);
     }
   } catch(error) {
     if (error.message.includes('WATCHLIST_CONFLICT')) {
       try {
         items=await host.request('watchlist.getItems'); buildRows();
         void subscribe().catch(report); void loadHistory();
-        if ($('watch-editor').open) updateEditorActions();
+        if ($('watch-editor').open) { updateEditorActions(); searchChoices(0); }
       } catch(refreshError) { report(refreshError); }
     }
     if ($('watch-editor').open) message('watch-error',error.message); else report(error);
@@ -395,7 +422,13 @@ function updateEditorActions() {
 }
 
 $('watch-add').onclick=()=>openEditor(); $('watch-cancel').onclick=()=>$('watch-editor').close();
-$('watch-search').oninput=$('watch-market').onchange=renderChoices;
+$('watch-search').oninput=()=>searchChoices();
+$('watch-market').onchange=()=>searchChoices(0);
+$('watch-editor').addEventListener('close',()=>{
+  if ($('watch-editor').open) return;
+  searchSequence++; clearTimeout(searchTimer); searchResults.clear();
+  $('watch-choice').replaceChildren();
+});
 $('watch-form').onsubmit=event=>{
   event.preventDefault(); const item=selectedItem(); if (!item||saving) return;
   $('watch-save').disabled=true;
@@ -429,32 +462,36 @@ root.ondrop=event=>{
   clearDragging(); move(from,to,afterRow(event,row));
 };
 root.ondragend=clearDragging;
-new ResizeObserver(()=>{setSizeLabel();paintRows(true);}).observe(document.documentElement);
+new ResizeObserver(()=>{setSizeLabel();paintRows(true);queueHistory();}).observe(document.documentElement);
 
-paintControls(); buildRows(); setSizeLabel(); await host.ready();
-if (host.preview) $('market-status').textContent='隔离试加载';
+paintControls(); buildRows(); setSizeLabel();
+const ready=host.ready();
+if (host.preview) {
+  await ready;
+  $('market-status').textContent='隔离试加载';
+}
 else {
   try {
-    const [settings,saved]=await Promise.all([host.request('settings.get'),host.request('watchlist.getItems')]);
+    const [{settings,items:saved,quotes:initialQuotes,series,directory}]=await Promise.all([host.request('market.openWatchlist'),ready]);
     $('watch-title').textContent=settings.title ?? '市场观察';
     layout=settings.layout==='grid'?'grid':'list'; range=ranges.find(option=>option.hours===settings.rangeHours) ?? ranges[1];
-    items=saved; paintControls(); buildRows();
+    applyHistory(series);
+    items=saved; applyDirectory(directory,items.map(marketId).join('|')); paintControls(); buildRows();
+    applyQuoteSnapshot(initialQuotes);
     void subscribe().catch(report);
-    await refreshInfo(); void loadHistory();
+    void loadHistory();
+    void refreshInfo().catch(report);
   } catch(error) { report(error); }
   setInterval(()=>{
     if (document.hidden) return;
     void quoteSubscription.refresh();
     void refreshInfo().catch(report);
+    if ($('watch-editor').open && searchState==='waiting') searchChoices(0);
   },5000);
-  setInterval(()=>void loadHistory(),15_000);
-  root.addEventListener('scroll',()=>{
-    clearTimeout(scrollHistoryTimer);
-    scrollHistoryTimer=setTimeout(()=>void loadHistory(),120);
-  },{passive:true});
+  root.addEventListener('scroll',queueHistory,{passive:true});
   document.addEventListener('visibilitychange',()=>{
     scheduleQuoteExpiry();
-    if (document.hidden) return;
+    if (document.hidden) { clearTimeout(scrollHistoryTimer); historyUpdates.stop(); return; }
     void quoteSubscription.refresh();
     void refreshInfo().catch(report);
     paintRows(true);

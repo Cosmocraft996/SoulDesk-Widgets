@@ -1,12 +1,23 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {applyCandleQuote,candleGap,confirmedRows,firstMissingCandle,gapHistoryRetryAt,initialHistoryRetryAt,mergeCandle,mergeRows} from './src/chart-candles.js';
+import {applyCandleQuote,candleGap,confirmedRows,firstMissingCandle,gapHistoryRetryAt,initialHistoryRetryAt,mergeCandle,mergeRows,updateCandleWindow} from './src/chart-candles.js';
 
 const time=1795958760000;
 const snapshot={
   time,closeTime:time+59999,open:'59848.30',high:'59856.69',low:'59814.05',close:'59830.82',volume:'1.12'
 };
 const trade=(price,seconds)=>({price,sourceUtcMs:time+seconds*1000,quality:'fresh'});
+
+test('小图尾段更新保留仍在窗口内的历史并处理回补、裁剪与全量替换',()=>{
+  const existing=[{time:1},{time:3},{time:4,close:'100'}];
+  const updated=updateCandleWindow(existing,[{time:2},{time:3},{time:4,close:'101'}],2);
+  assert.deepEqual(updated,[{time:2},{time:3},{time:4,close:'101'}]);
+  assert.deepEqual(updateCandleWindow(updated,[{time:5}],3),[{time:3},{time:4,close:'101'},{time:5}]);
+  assert.deepEqual(updateCandleWindow(updated,[],4),[{time:4,close:'101'}]);
+  assert.equal(updateCandleWindow(updated,null,null),updated);
+  const replacement=[{time:7},{time:8}];
+  assert.equal(updateCandleWindow(updated,replacement,null),replacement);
+});
 
 test('缺口补齐短重试，已知限流等待遵守服务端建议',()=>{
   const now=1_000;

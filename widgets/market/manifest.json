@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "local.souldesk.market",
   "name": "币安行情与价格警报",
-  "version": "0.3.30",
+  "version": "0.3.38",
   "hostApiMajor": 1,
   "loadCheck": 1,
-  "entry": "dist/index.html",
+  "entry": "dist/watch.html",
   "defaultSize": {
     "width": 430,
     "height": 460

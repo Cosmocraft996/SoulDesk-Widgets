@@ -32,6 +32,16 @@ export function firstAt(rows,time) {
   return left;
 }
 
+export function updateCandleWindow(current, rows, windowStart) {
+  if (!rows) return current;
+  if (windowStart==null) return rows;
+  const begin=firstAt(current,windowStart);
+  const end=rows.length?firstAt(current,rows[0].time):current.length;
+  if (begin>=end) return rows;
+  if (!rows.length&&begin===0) return current;
+  return current.slice(begin,end).concat(rows);
+}
+
 export function mergeRows(existing,incoming,keepExisting=false) {
   if (!incoming.length) return existing;
   const start=firstAt(existing,incoming[0].time), end=firstAt(existing,incoming.at(-1).time+1);

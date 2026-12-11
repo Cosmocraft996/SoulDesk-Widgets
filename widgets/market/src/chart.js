@@ -1,6 +1,7 @@
 import {connectHost} from './host.js';
 import {indicatorTemplates,emaSeries,chartBands} from './chart-indicators.js';
-import {applyCandleQuote,candleGap,confirmedRows,firstAt,firstMissingCandle,gapHistoryRetryAt,historyRateLimited,initialHistoryRetryAt,mergeRows} from './chart-candles.js';
+import {applyCandleQuote,confirmedRows,firstAt,historyRateLimited,mergeRows} from './chart-candles.js';
+import {createCandleUpdates} from './candle-updates.js';
 import {maintainChartSubscription,usableMarketQuote} from './chart-subscription.js';
 import {comparePrice,directionAtPrice} from './price.js';
 import {$,marketName,pair,marketId,quoteKey,quoteId,formatPrice,percentage,tone,timeText,element,canvasContext,drawLine,chartRuleRows,chartRuleLevels,sameChartRuleLevels} from './market-ui.js';
@@ -62,9 +63,8 @@ let period=chartPeriod.value, source=isPerp&&requestedSource==='mark'?'mark':'la
 let templateId=chartTemplate.value, emaCache=null, bandsCache=null, seriesReady=false;
 $('chart-source').value=source;
 let visible=defaultVisible, offset=0, priceRange=null, cursor=null, drag=null, scale=null;
-let loading=false, flow=0, loadingHistory=false, historyDone=false, historyRetryAt=0, historyEndTime=null;
-let historyOptions=true, liveSupported=true, liveBusy=false, liveGeneration=null, liveLease=null;
-let liveRows=[], liveEvent=null, restSynced=false, nextSeriesAt=0, nextOiAt=0, lastLiveAt=0, gapStart=null, gapEnd=null;
+let flow=0, loadingHistory=false, historyDone=false, historyRetryAt=0, historyEndTime=null;
+let seriesRevision, seriesLimit=0, nextOiAt=0;
 let rules=[], quotes=new Map(), editing=null, saving=false, draftSide='up', draftPrice=null, draftTouched=false;
 let quoteSnapshotAt=0;
 let ruleLabels=[], pendingLevel=null, rulesRequest=0, renderedRules=null;
@@ -84,18 +84,6 @@ function updateTemplateControls() {
   const active=template?.interval===period;
   for (const id of ['toggle-ma','ma-config','toggle-boll']) $(id).hidden=active;
   message('chart-template-description',template?`${template.description}${active?'':'切回日线即可显示通道。'}`:'');
-}
-
-async function restoreChartView() {
-  try {
-    const saved=await host.request('storage.get');
-    const savedPeriod=saved?.chartPeriod, savedTemplate=saved?.chartIndicatorTemplate;
-    if (typeof savedPeriod==='string'&&Object.hasOwn(duration,savedPeriod)) period=chartPeriod.value=savedPeriod;
-    if (typeof savedTemplate==='string'&&Object.hasOwn(indicatorTemplates,savedTemplate)) templateId=chartTemplate.value=savedTemplate;
-    updateTemplateControls();
-  } catch(error) {
-    message('chart-view-error',`无法读取上次 K 线周期和指标模板：${error.message}`);
-  }
 }
 
 async function rememberChartView() {
@@ -130,7 +118,7 @@ $('ma-form').onsubmit=async event=>{
   event.preventDefault(); const settings=parsePeriods($('ma-periods').value);
   if (!settings) { message('ma-error','请输入 1–6 个互不重复的 1–200 整数。'); return; }
   $('ma-save').disabled=true;
-  try { await host.request('market.preferences',{maPeriods:settings.join(',')}); maPeriods=settings; indicators.ma=true; $('toggle-ma').setAttribute('aria-pressed','true'); $('ma-dialog').close(); draw(); if (bars.length<initialLimit()) void loadSeries(false,true); }
+  try { await host.request('market.preferences',{maPeriods:settings.join(',')}); maPeriods=settings; indicators.ma=true; $('toggle-ma').setAttribute('aria-pressed','true'); $('ma-dialog').close(); draw(); if (bars.length<initialLimit()) void loadSeries(); }
   catch(error) { message('ma-error',error.message); }
   finally { $('ma-save').disabled=false; }
 };
@@ -143,11 +131,6 @@ const clamp=(value,min,max)=>Math.max(min,Math.min(max,value));
 
 function seriesFailure(error) {
   return historyRateLimited(error)?'币安限流，稍后自动重试':'上次 K 线更新失败';
-}
-
-function retrySeries(error) {
-  if (historyRateLimited(error)||(gapStart!==null&&gapEnd!==null)) nextSeriesAt=gapHistoryRetryAt(error,nextSeriesAt);
-  else if (!restSynced) nextSeriesAt=initialHistoryRetryAt(error,nextSeriesAt);
 }
 
 function oldestOffset(earliest=bars[0].time) {
@@ -165,7 +148,7 @@ function initialLimit() {
 
 function applyBars(rows) {
   const previous=bars, previousLatest=previous.at(-1)?.time;
-  bars=mergeRows(bars,rows);
+  bars=bars.slice(0,firstAt(bars,rows[0].time)).concat(rows);
   retainQuoteExtremes();
   if (previousLatest&&offset>rightPadding) offset+=(bars.at(-1).time-previousLatest)/duration[period];
   return bars!==previous;
@@ -179,7 +162,7 @@ function retainQuoteExtremes() {
   return true;
 }
 
-let drawPending=false, hoverPending=false;
+let drawPending=false, hoverPending=false, firstFrameSent=false;
 function scheduleDraw() {
   if (drawPending||document.hidden) return;
   drawPending=true;
@@ -200,128 +183,41 @@ function scheduleHover() {
   });
 }
 
-function includeGap(start,end) {
-  if (start>end) return;
-  if (gapEnd===null) nextSeriesAt=0;
-  gapStart=gapStart===null?start:Math.min(gapStart,start);
-  gapEnd=gapEnd===null?end:Math.max(gapEnd,end);
-}
-
-function releaseLive() {
-  if (liveLease) void host.request('market.candleLive',{...liveLease,release:true}).catch(()=>{});
-  liveLease=null;
-}
-
-async function loadSeries(reset=false,full=false) {
-  if (!seriesReady||(loading&&!reset)) return;
+function loadSeries(reset=false) {
+  if (!seriesReady||document.hidden) return;
   if (reset) {
-    releaseLive();
     flow++; bars=[]; interest=[]; seriesWarning=''; oiWarning='';
     emaCache=bandsCache=null;
-    liveRows=[]; liveEvent=null; liveGeneration=null; restSynced=false; gapStart=null; gapEnd=null; nextSeriesAt=0; nextOiAt=0; lastLiveAt=0;
+    seriesRevision=undefined; seriesLimit=0; nextOiAt=0;
     loadingHistory=false; historyDone=false; historyRetryAt=0; historyEndTime=null;
     resetView(visible); draw();
   }
-  const generation=flow;
-  loading=true;
-  const key=quoteKey(instrument,source), interval=period, limit=activeTemplate()?pageSize:initialLimit();
-  const args={key,interval,limit};
-  nextSeriesAt=Date.now()+Math.max(60_000,Math.min(duration[interval],300_000));
-  refreshInterest();
-  try {
-    if (!bars.length&&historyOptions) {
-      try {
-        const saved=await host.request('market.candles',{...args,cachedOnly:true});
-        if (generation!==flow) return;
-        applyBars(confirmedRows(saved.rows,true));
-        if (bars.length) { seriesWarning='正在更新，已显示本地缓存'; draw(); }
-      } catch(error) {
-        if (/unknown field|未知参数/i.test(error.message)) historyOptions=false;
-      }
-    }
-    if (generation!==flow) return;
-    const missing=gapEnd===null?null:gapStart;
-    const step=duration[interval], after=bars.at(-1)?.time;
-    const tailCount=after&&Math.ceil((Date.now()-after)/step)+2;
-    if (missing!==null) {
-      args.startTime=missing;
-      args.limit=Math.min(pageSize,(gapEnd-missing)/step+1);
-      args.endTime=missing+(args.limit-1)*step;
-    } else if (historyOptions&&restSynced&&!full&&bars.length>=limit&&tailCount>0&&tailCount<limit) {
-      args.startTime=after; args.limit=Math.max(2,tailCount);
-    }
-    const {rows,stale,warning}=await host.request('market.candles',args);
-    if (generation!==flow) return;
-    applyBars(confirmedRows(rows,stale));
-    applyBars(liveRows);
-    if (missing===null&&!stale) {
-      const discovered=candleGap(bars,step);
-      if (discovered) includeGap(discovered.start,discovered.end);
-    }
-    if (!stale) restSynced=true;
-    if (missing!==null&&gapStart===missing&&gapEnd!==null) {
-      gapStart=firstMissingCandle(bars,missing,gapEnd,step);
-      if (gapStart===null) gapEnd=null;
-      else if (!stale) nextSeriesAt=Date.now()+(gapStart===missing?10_000:1000);
-    }
-    if (stale) retrySeries(warning);
-    seriesWarning=stale?seriesFailure(warning):gapStart!==null?'正在补齐缺失的 K 线':bars.length?'':'暂未取得 K 线';
-  } catch(error) {
-    if (generation===flow) {
-      seriesWarning=seriesFailure(error);
-      retrySeries(error);
-    }
-  } finally {
-    if (generation===flow) { loading=false; draw(); void loadOlder(true); }
-  }
+  candleUpdates.restart();
 }
 
-async function pollLive() {
-  if (!seriesReady||document.hidden||source!=='last'||!liveSupported||liveBusy) return;
-  liveBusy=true;
-  const generation=flow, args={key:quoteKey(instrument),interval:period};
-  liveLease=args;
-  try {
-    const next=await host.request('market.candleLive',args);
-    if (generation!==flow) return;
-    const newConnection=next.connected&&next.generation!==liveGeneration;
-    if (!next.connected||newConnection) {
-      if (liveGeneration!==null&&bars.length) {
-        gapStart??=bars.at(-1).time;
-        gapEnd=null;
-      }
-      liveRows=[]; liveEvent=null;
-    }
-    liveGeneration=next.connected?next.generation:null;
-    if (!next.rows.length) return;
-    const previous=bars.at(-1)?.time, step=duration[period];
-    if (next.eventTime!==liveEvent) lastLiveAt=Date.now();
-    liveEvent=next.eventTime;
-    liveRows=next.rows;
-    const changed=applyBars(liveRows), previousWarning=seriesWarning;
-    if (changed) {
-      // 检查新推送涉及的尾段。连接未换代时也可能漏掉已收盘数据。
-      const from=firstAt(bars,Math.min(previous??Infinity,liveRows[0].time));
-      const discovered=candleGap(bars,step,from);
-      if (discovered) includeGap(discovered.start,discovered.end);
-    }
-    if (gapStart!==null) {
-      if (gapEnd===null) {
-        gapEnd=next.rows.at(-1).time-step;
-        nextSeriesAt=0;
-      }
-      gapStart=firstMissingCandle(bars,gapStart,gapEnd,step);
-      if (gapStart===null) {
-        gapEnd=null;
-        if (seriesWarning==='正在补齐缺失的 K 线') seriesWarning='';
-      } else if (Date.now()>=nextSeriesAt) void loadSeries();
-    }
-    if (!restSynced&&gapStart===null&&Date.now()>=nextSeriesAt) void loadSeries();
-    if (changed||previousWarning!==seriesWarning) scheduleDraw();
-  } catch(error) {
-    if (/METHOD_NOT_FOUND|未知业务接口/.test(error.message)) liveSupported=false;
-  } finally { liveBusy=false; }
+function applySeries(snapshot,limit) {
+  const previousWarning=seriesWarning;
+  seriesLimit=limit;
+  seriesRevision=snapshot.revision;
+  const changed=!!snapshot.rows?.length&&applyBars(snapshot.rows);
+  seriesWarning=snapshot.warning?seriesFailure(snapshot.warning):!snapshot.connected&&bars.length?'正在连接 · 已显示历史 K 线':
+    snapshot.backfilling&&bars.length?'正在补齐缺失的 K 线':'';
+  if (changed||seriesWarning!==previousWarning) scheduleDraw();
 }
+
+const candleUpdates=createCandleUpdates(host,{
+  read() {
+    if (!seriesReady||document.hidden) return [];
+    const limit=activeTemplate()?pageSize:initialLimit();
+    return [{key:quoteKey(instrument,source),interval:period,limit,knownRevision:limit===seriesLimit?seriesRevision:undefined,tailUpdates:true}];
+  },
+  apply([snapshot],[view]) {
+    applySeries(snapshot,view.limit);
+    refreshInterest();
+    void loadOlder(true);
+  },
+  fail(error) { seriesWarning=seriesFailure(error); scheduleDraw(); },
+});
 
 function refreshInterest() {
   if (!isPerp||!indicators.oi||document.hidden||Date.now()<nextOiAt) return;
@@ -356,7 +252,7 @@ function needsEmaHistory(distance) {
 }
 
 async function loadOlder(emaOnly=false) {
-  if (emaOnly&&(!activeTemplate()||loading||document.hidden)) return;
+  if (emaOnly&&(!activeTemplate()||document.hidden)) return;
   if (!bars.length||loadingHistory||historyDone||Date.now()<historyRetryAt) return;
   const endTime=historyEndTime??bars[0].time-1, earliest=endTime+1;
   const distance=oldestOffset(earliest)-offset;
@@ -630,6 +526,13 @@ function draw() {
   verticalCrosshair.style.height=`${plot.axis-plot.top}px`;
   horizontalCrosshair.style.width=`${plot.right-plot.left}px`;
   paintHover();
+  if (rows.length&&!firstFrameSent&&!document.hidden&&!host.preview) {
+    firstFrameSent=true;
+    requestAnimationFrame(()=>{
+      if (document.hidden) { firstFrameSent=false; return; }
+      void host.request('market.surfacePainted').catch(()=>{});
+    });
+  }
 }
 
 function explainDraft() {
@@ -1014,10 +917,15 @@ function cancelPointer(event) {
 canvas.onpointercancel=canvas.onlostpointercapture=cancelPointer;
 new ResizeObserver(draw).observe($('chart-stage'));
 
-await host.ready();
+const ready=host.ready();
+const bootstrapAt=performance.now();
+const bootstrap=host.preview?null:host.request('market.openChart',quoteKey(instrument,source)).catch(error=>{
+  message('chart-view-error',`无法读取详情首屏：${error.message}`);
+  return null;
+});
+await ready;
 if (host.preview) $('chart-empty').textContent='隔离试加载';
 else {
-  const restoredView=restoreChartView();
   let subscriptionError;
   const clearSubscriptionError=()=>{
     if (subscriptionError&&$('chart-error').textContent===subscriptionError) message('chart-error');
@@ -1034,6 +942,7 @@ else {
     }
   };
   const subscribeQuotes=()=>host.subscribe(isPerp?[quoteKey(instrument),quoteKey(instrument,'mark')]:[quoteKey(instrument)],snapshot=>{
+    quoteSnapshotAt=performance.now();
     if (snapshot.error&&!snapshot.quotes) {
       quotes.clear();
       if (subscriptionError!==snapshot.error) {
@@ -1044,7 +953,6 @@ else {
       return;
     }
     clearSubscriptionError();
-    quoteSnapshotAt=performance.now();
     quotes=new Map(snapshot.quotes.map(q=>[quoteId(q.key),q]));
     let changed=retainQuoteExtremes();
     if (!$('chart-rule-form').hidden&&!editing&&!draftTouched&&!$('alert-threshold').value&&freshQuote()) {
@@ -1058,39 +966,48 @@ else {
     subscriptionError=error?.message??String(error);
     fail(error);
   }, clearSubscriptionError, query.get('chartSubscriptionRetry')==='1');
+  let nextInstrumentLookup=0;
   const refreshRealtime=()=>{
     if (document.hidden) return;
     refreshQuoteView();
     void maintainQuotes();
-    void pollLive();
+    if (seriesReady) refreshInterest();
+    if (!instrument.tickSize && performance.now()>=nextInstrumentLookup) {
+      nextInstrumentLookup=performance.now()+3000;
+      void host.request('market.instruments',{keys:[quoteKey(instrument)]}).then(([matched])=>{
+        if (matched) {
+          instrument=matched;
+          $('chart-title').textContent=pair(instrument);
+        }
+      }).catch(fail);
+    }
   };
   refreshRealtime();
-  try {
-    const settings=await host.request('settings.get');
-    maPeriods=parsePeriods(settings.maPeriods??'')??defaultMa;
-    const resolveInstrument=async()=>{
-      const list=await host.request('market.instruments');
-      instrument=list.find(item=>item.symbol===symbol&&item.market===market)??instrument;
-      $('chart-title').textContent=pair(instrument);
-    };
-    await Promise.all([resolveInstrument(),readRules()]);
-  } catch(error) { fail(error); }
-  await restoredView;
+  void readRules().catch(fail);
+  const initial=await bootstrap;
+  if (initial) {
+    if (Object.hasOwn(duration,initial.period)) period=chartPeriod.value=initial.period;
+    if (Object.hasOwn(indicatorTemplates,initial.template)) templateId=chartTemplate.value=initial.template;
+    updateTemplateControls();
+    maPeriods=parsePeriods(initial.maPeriods??'')??defaultMa;
+    if (!quoteSnapshotAt) {
+      quoteSnapshotAt=bootstrapAt;
+      quotes=new Map(initial.quotes.map(quote=>[quoteId(quote.key),quote]));
+    }
+    const snapshot=initial.series;
+    if (snapshot?.rows?.length&&snapshot.interval===period&&quoteId(snapshot.key)===quoteId(quoteKey(instrument,source))) {
+      applySeries(snapshot,initial.limit);
+    }
+    refreshQuoteView(true);
+  }
   seriesReady=true;
   chartPeriod.disabled=chartTemplate.disabled=false;
-  void loadSeries();
   refreshRealtime();
+  loadSeries();
   setInterval(refreshRealtime,1000);
-  setInterval(()=>{
-    if (document.hidden) return;
-    refreshInterest();
-    if (Date.now()>=nextSeriesAt&&(!restSynced||source==='mark'||Date.now()-lastLiveAt>=60_000||gapStart!==null||!bars.length)) void loadSeries();
-    void loadOlder(true);
-  },5000);
   document.addEventListener('visibilitychange',()=>{
-    if (document.hidden) releaseLive();
-    else { refreshRealtime(); refreshInterest(); refreshQuoteView(true); }
+    if (document.hidden) { candleUpdates.stop(); return; }
+    refreshRealtime(); loadSeries(); refreshQuoteView(true);
   });
-  window.addEventListener('pagehide',releaseLive);
   setInterval(()=>void readRules().catch(fail),7500);
 }
